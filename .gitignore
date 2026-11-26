@@ -1,0 +1,93 @@
+# ==========================================
+# VOXERA REPOSITORY .GITIGNORE
+# Strict Secret, Cache & Artifact Exclusion Policy
+# ==========================================
+
+# 1. Security: API Keys, Environment Variables & Secrets
+.env
+.env.*
+*.env
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.local
+frontend/.env.*
+frontend/.env.*.local
+*.pem
+*.key
+*.cert
+# Allow example environment templates
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# 2. SQLite Database & Live Telemetry Storage
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite*
+voxera.db
+voxera.db-shm
+voxera.db-wal
+backend/voxera.db
+backend/voxera.db-shm
+backend/voxera.db-wal
+
+# 3. Python Virtual Environments, Bytecode & Testing Caches
+venv/
+.venv/
+backend/venv/
+ENV/
+env/
+__pycache__/
+*/__pycache__/
+*/*/__pycache__/
+*/*/*/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 4. Node.js & Next.js Build Outputs & Dependencies
+node_modules/
+frontend/node_modules/
+.next/
+frontend/.next/
+out/
+frontend/out/
+build/
+dist/
+.turbo/
+*.tsbuildinfo
+next-env.d.ts
+frontend/next-env.d.ts
+
+# 5. Scratch, Dumps, Packages & Temporary Artifacts
+scratch/
+scratch_*.txt
+*.tmp
+*.bak
+*.swp
+*.xml
+*.zip
+smoke_test_runner.py
+
+# 6. Logs & Diagnostics
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+scripts/*.log
+
+# 7. OS & IDE Metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.kombai/
