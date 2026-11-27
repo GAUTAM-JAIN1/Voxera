@@ -58,7 +58,7 @@ def _build_engine():
         )
     host = (urlsplit(url).hostname or "").lower()
 
-    connect_args = {}
+    connect_args = {"timeout": 5.0, "command_timeout": 8.0}
     if not is_local:
         connect_args["ssl"] = True
     # Neon's PgBouncer pooler (-pooler hosts) does not support asyncpg prepared statements.

@@ -256,39 +256,91 @@ export class BargeInDetector {
   }
 }
 
+/** Resolves the list of available speech synthesis voices, waiting for voiceschanged if needed. */
+export function getVoicesAsync(): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return Promise.resolve([]);
+  const synth = window.speechSynthesis;
+  const current = synth.getVoices();
+  if (current && current.length > 0) return Promise.resolve(current);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(synth.getVoices() || []);
+      }
+    }, 450);
+
+    const onVoicesChanged = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        synth.removeEventListener("voiceschanged", onVoicesChanged);
+        resolve(synth.getVoices() || []);
+      }
+    };
+    synth.addEventListener("voiceschanged", onVoicesChanged);
+  });
+}
+
 /** Indian-accent browser fallback (only used if cloud TTS fails). Resolves false if unusable. */
-export function pickIndianVoice(): SpeechSynthesisVoice | null {
+export function pickIndianVoice(voicesList?: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
+  const voices = voicesList && voicesList.length > 0 ? voicesList : window.speechSynthesis.getVoices();
+  if (!voices || voices.length === 0) return null;
+
+  // 1. Look for hi-IN voices
   const hi = voices.filter((v) => /^hi[-_]IN/i.test(v.lang));
-  for (const p of ["Swara", "Neerja", "Heera", "Kalpana", "Lekha", "Google"]) {
+  for (const p of ["Swara", "Neerja", "Heera", "Kalpana", "Lekha", "Google", "Hemant", "Ravi"]) {
     const m = hi.find((v) => v.name.includes(p));
     if (m) return m;
   }
-  return hi[0] ?? voices.find((v) => /^en[-_]IN/i.test(v.lang)) ?? null;
+  if (hi[0]) return hi[0];
+
+  // 2. Look for en-IN voices (English - India)
+  const enIn = voices.filter((v) => /^en[-_]IN/i.test(v.lang));
+  for (const p of ["Neerja", "Prabhat", "Heera", "Ravi", "Google", "India"]) {
+    const m = enIn.find((v) => v.name.includes(p));
+    if (m) return m;
+  }
+  if (enIn[0]) return enIn[0];
+
+  // 3. Fallback: on Windows without Hindi language pack, pick any default voice gracefully
+  return voices.find((v) => v.default) || voices[0] || null;
 }
 
-export function speakWithBrowserIndianVoice(text: string, rate = 1.05): Promise<boolean> {
+export async function speakWithBrowserIndianVoice(text: string, rate = 1.05): Promise<boolean> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return false;
+  const synth = window.speechSynthesis;
+  const voices = await getVoicesAsync();
+  const voice = pickIndianVoice(voices);
+
   return new Promise((resolve) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) return resolve(false);
-    const synth = window.speechSynthesis;
     let guard = 0;
     const done = (ok: boolean) => {
       window.clearTimeout(guard);
       resolve(ok);
     };
     const u = new SpeechSynthesisUtterance(text);
-    const voice = pickIndianVoice();
-    u.lang = voice?.lang || "hi-IN"; // never fall back to the browser's default (US) voice
-    if (voice) u.voice = voice;
+    if (voice) {
+      u.voice = voice;
+      u.lang = voice.lang;
+    } else {
+      u.lang = "hi-IN";
+    }
     u.rate = rate;
     u.onend = () => done(true);
     u.onerror = () => done(false);
     guard = window.setTimeout(() => {
-      synth.cancel();
+      try { synth.cancel(); } catch {}
       done(false);
     }, 12000);
-    synth.cancel();
-    synth.speak(u);
+    try {
+      synth.cancel();
+      synth.speak(u);
+    } catch {
+      done(false);
+    }
   });
 }

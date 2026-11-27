@@ -1,7 +1,7 @@
 """
 Deepgram live-STT WebSocket proxy.
 
-Browser (16kHz linear16 PCM, binary frames) -> FastAPI -> Deepgram `wss://api.deepgram.com/v1/listen`.
+Browser (raw linear16 PCM, binary frames) -> FastAPI -> Deepgram `wss://api.deepgram.com/v1/listen`.
 DEEPGRAM_API_KEY never leaves the server. Compact JSON events go back to the browser:
   {"type": "ready"}
   {"type": "interim", "text": "..."}
@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 
 import websockets
@@ -38,20 +38,65 @@ MAX_SESSION_SECONDS = int(os.getenv("DEEPGRAM_MAX_SESSION_S", "900"))
 _active = 0
 
 
-def build_deepgram_url(model: Optional[str] = None, language: Optional[str] = None) -> str:
-    params = {
-        "model": model or os.getenv("DEEPGRAM_MODEL", "nova-2"),
-        "language": language or os.getenv("DEEPGRAM_LANGUAGE", "multi"),
-        "encoding": "linear16",
-        "sample_rate": "16000",
-        "channels": "1",
-        "interim_results": "true",
-        "smart_format": "true",
-        "endpointing": "350",
-        "utterance_end_ms": "1000",
-        "vad_events": "true",
-    }
+def build_deepgram_url(
+    model: Optional[str] = None,
+    language: Optional[str] = None,
+    sample_rate: int = 16000,
+    keywords: Optional[List[str]] = None,
+) -> str:
+    m = model or os.getenv("DEEPGRAM_MODEL", "nova-3")
+    lang = language or os.getenv("DEEPGRAM_LANGUAGE", "multi")
+    params: List[tuple[str, str]] = [
+        ("model", m),
+        ("language", lang),
+        ("encoding", "linear16"),
+        ("sample_rate", str(sample_rate)),
+        ("channels", "1"),
+        ("interim_results", "true"),
+        ("smart_format", "true"),
+        ("endpointing", "550"),
+        ("utterance_end_ms", "1200"),
+        ("vad_events", "true"),
+    ]
+    if keywords:
+        key_name = "keyterm" if "nova-3" in m else "keywords"
+        for kw in keywords:
+            clean = kw.strip() if isinstance(kw, str) else ""
+            if clean:
+                params.append((key_name, clean))
     return f"{DEEPGRAM_WS_URL}?{urlencode(params)}"
+
+
+async def get_agent_keywords(agent_id: str) -> List[str]:
+    """Fetch active agent catalog item names and aliases for Deepgram keyword/keyterm boosting."""
+    if not agent_id:
+        return []
+    try:
+        from backend.services.catalog_cache import _CACHE, _is_fresh, get_agent_snapshot
+        snap = _CACHE.get(agent_id)
+        if not snap or not _is_fresh(snap):
+            from backend.database import async_session_factory
+            async with async_session_factory() as db:
+                snap = await get_agent_snapshot(db, agent_id)
+        terms: List[str] = []
+        if snap and snap.items:
+            for item in snap.items:
+                if item.name:
+                    terms.append(item.name.strip())
+                for alias in (item.aliases or []):
+                    if alias:
+                        terms.append(alias.strip())
+        seen = set()
+        deduped = []
+        for t in terms:
+            clean = t.strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                deduped.append(clean)
+        return deduped[:50]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not load catalog keywords for agent %s: %s: %s", agent_id, type(exc).__name__, exc)
+        return []
 
 
 def parse_deepgram_message(raw: Any) -> Optional[Dict[str, Any]]:
@@ -154,14 +199,47 @@ async def proxy_stt_socket(ws: WebSocket) -> None:
     dg = None
     tasks: list = []
     try:
+        sample_rate_raw = ws.query_params.get("sample_rate", "16000")
         try:
-            dg = await _connect_upstream(
-                build_deepgram_url(), {"Authorization": f"Token {settings.DEEPGRAM_API_KEY}"})
-        except Exception as exc:  # noqa: BLE001  (message could echo headers: log type only)
-            logger.warning("Deepgram upstream connect failed: %s", type(exc).__name__)
-            await ws.close(code=CLOSE_UPSTREAM, reason="DEEPGRAM_UPSTREAM_FAILED")
-            return
-        logger.info("dg stream open (+%dms, active=%d)", int((time.monotonic() - t0) * 1000), _active)
+            sample_rate = int(sample_rate_raw)
+        except ValueError:
+            sample_rate = 16000
+
+        agent_id = ws.query_params.get("agent_id") or ""
+        keywords = await get_agent_keywords(agent_id) if agent_id else []
+
+        primary_model = os.getenv("DEEPGRAM_MODEL", "nova-3")
+        primary_lang = os.getenv("DEEPGRAM_LANGUAGE", "multi")
+        primary_url = build_deepgram_url(
+            model=primary_model,
+            language=primary_lang,
+            sample_rate=sample_rate,
+            keywords=keywords,
+        )
+        headers = {"Authorization": f"Token {settings.DEEPGRAM_API_KEY}"}
+
+        try:
+            dg = await _connect_upstream(primary_url, headers)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Deepgram primary connect failed (%s, %s): %s. Trying nova-2 fallback...",
+                primary_model, primary_lang, type(exc).__name__,
+            )
+            fallback_url = build_deepgram_url(
+                model="nova-2",
+                language="hi",
+                sample_rate=sample_rate,
+                keywords=keywords,
+            )
+            try:
+                dg = await _connect_upstream(fallback_url, headers)
+            except Exception as exc2:  # noqa: BLE001
+                logger.warning("Deepgram fallback connect also failed: %s", type(exc2).__name__)
+                await ws.close(code=CLOSE_UPSTREAM, reason="DEEPGRAM_UPSTREAM_FAILED")
+                return
+
+        logger.info("dg stream open (+%dms, active=%d, rate=%d, terms=%d)",
+                    int((time.monotonic() - t0) * 1000), _active, sample_rate, len(keywords))
         await ws.send_json({"type": "ready"})
 
         tasks = [asyncio.create_task(_browser_to_dg(ws, dg)), asyncio.create_task(_dg_to_browser(ws, dg, t0))]

@@ -46,6 +46,7 @@ from backend.services.auth_service import (
     create_access_token,
     get_current_user,
     get_optional_user,
+    get_optional_user_id,
     register_user,
 )
 from backend.routers.dev_router import dev_router
@@ -53,6 +54,7 @@ from backend.routers.ops_router import ops_router
 from backend.routers.refine_router import refine_router
 from backend.routers.telegram_router import telegram_router
 from backend.services.catalog_build_hook import extract_and_persist_catalog
+from backend.services import catalog_cache
 from backend.services.catalog_cache import AgentCatalogSnapshot, get_agent_snapshot
 from backend.services.catalog_cache import invalidate_agent as invalidate_catalog_cache
 from backend.services.catalog_parser import MAX_UPLOAD_BYTES, CatalogParseError, parse_catalog_file
@@ -421,11 +423,26 @@ class _AgentSnapshot:
     business_type: str = "general"
 
 
-def _snapshot_allows(snap: _AgentSnapshot, user: Optional[User]) -> bool:
-    return snap.is_demo or snap.user_id is None or (user is not None and snap.user_id == user.id)
+def _snapshot_allows(snap: _AgentSnapshot, user: Optional[Any]) -> bool:
+    uid = user if isinstance(user, str) else getattr(user, "id", None)
+    return snap.is_demo or snap.user_id is None or (uid is not None and snap.user_id == uid)
 
 
-async def _get_cached_agent(db: AsyncSession, agent_id: str, user: Optional[User]) -> _AgentSnapshot:
+def _cache_agent_row(agent: Agent) -> _AgentSnapshot:
+    snap = _AgentSnapshot(
+        id=agent.id, system_prompt=agent.system_prompt or "", is_demo=bool(agent.is_demo), user_id=agent.user_id,
+        business_type=agent.business_type or "general",
+    )
+    if len(_AGENT_CACHE) > 500:
+        _AGENT_CACHE.clear()
+    now = time.monotonic()
+    _AGENT_CACHE[agent.id] = (snap, now + AGENT_CACHE_TTL_SECONDS)
+    if agent.is_demo:
+        _AGENT_CACHE["__demo__"] = (snap, now + AGENT_CACHE_TTL_SECONDS)
+    return snap
+
+
+async def _get_cached_agent(db: Optional[AsyncSession], agent_id: str, user: Optional[Any]) -> _AgentSnapshot:
     """Cached agent lookup. Access control is re-checked on EVERY hit: the cache never widens access."""
     key = "__demo__" if (agent_id or "").strip() in _DEMO_ALIASES else agent_id
     now = time.monotonic()
@@ -435,23 +452,27 @@ async def _get_cached_agent(db: AsyncSession, agent_id: str, user: Optional[User
             return entry[0]
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
 
-    if key == "__demo__":
-        agent = (await db.execute(
-            select(Agent).where(Agent.is_demo.is_(True)).order_by(Agent.created_at.asc()).limit(1)
-        )).scalar_one_or_none()
-        if agent is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo agent unavailable")
-    else:
-        agent = await _get_accessible_agent(db, agent_id, user)
+    async def _fetch(session: AsyncSession) -> _AgentSnapshot:
+        if key == "__demo__":
+            agent = (await session.execute(
+                select(Agent).where(Agent.is_demo.is_(True)).order_by(Agent.created_at.asc()).limit(1)
+            )).scalar_one_or_none()
+            if agent is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo agent unavailable")
+        else:
+            agent = (await session.execute(select(Agent).where(Agent.id == agent_id))).scalar_one_or_none()
+            uid = user if isinstance(user, str) else getattr(user, "id", None)
+            if agent is None or not (agent.is_demo or agent.user_id is None or (uid is not None and agent.user_id == uid)):
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
+        snap = _cache_agent_row(agent)
+        if key == "__demo__":
+            _AGENT_CACHE["__demo__"] = (snap, time.monotonic() + AGENT_CACHE_TTL_SECONDS)
+        return snap
 
-    snap = _AgentSnapshot(
-        id=agent.id, system_prompt=agent.system_prompt or "", is_demo=bool(agent.is_demo), user_id=agent.user_id,
-        business_type=agent.business_type or "general",
-    )
-    if len(_AGENT_CACHE) > 500:
-        _AGENT_CACHE.clear()
-    _AGENT_CACHE[key] = (snap, now + AGENT_CACHE_TTL_SECONDS)
-    return snap
+    if db is not None:
+        return await _fetch(db)
+    async with async_session_factory() as session:
+        return await _fetch(session)
 
 
 def _invalidate_agent_cache(agent_id: str) -> None:
@@ -706,6 +727,7 @@ async def get_demo_agent(db: AsyncSession = Depends(get_db)) -> AgentDetailOut:
         )).scalar_one_or_none()
     if agent is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo agent unavailable")
+    _cache_agent_row(agent)
     return await _detail(db, agent)
 
 
@@ -725,6 +747,7 @@ async def get_agent(
     db: AsyncSession = Depends(get_db),
 ) -> AgentDetailOut:
     agent = await _get_accessible_agent(db, agent_id, user)
+    _cache_agent_row(agent)
     return await _detail(db, agent)
 
 
@@ -787,11 +810,12 @@ PHONE_CALL_DIRECTIVE = (
     "You are on an active live voice phone call. Speak in 1 to 2 short, natural conversational sentences ONLY "
     "(strictly under 25 words). NEVER dump full menus, raw price lists, tables, markdown (**bold**, bullet points, # headers), "
     "or emojis.\n"
-    "- ORDER-FIRST FLOW: Always assist the customer with their item and food choices FIRST. Do NOT demand customer name or 10-digit phone number on Turn 1 while the caller is still deciding what to order. Name and phone are collected only after items are selected or when volunteered by the customer.\n"
+    "- ORDER-FIRST FLOW: Always assist the customer with their item and food choices FIRST. NEVER ask for the caller's name or phone number while they are still adding or editing items (ask 'Aur kuch add karna hai, ya order confirm karein?' instead). Collect name + 10-digit phone ONLY once they want to confirm/finish the order, and NEVER re-ask a detail already captured.\n"
     "- AMBIGUOUS ITEMS: If an item mention is ambiguous (e.g., 'biryani' matching both Chicken Biryani and Mutton Biryani), you MUST mention ALL matching catalog options with their variants/prices so the customer can choose.\n"
     "- MULTI-ACTION TURNS: When the customer asks for multiple cart changes in one turn (e.g. 'Chicken ki jagah Mutton kar do aur Coke hata dena'), you MUST execute ALL changes (add Mutton, remove Chicken and Coke) in your tool call in that turn.\n"
-    "- ORDER MODIFICATIONS: If the caller replaces, changes, or removes an item (e.g. 'iski jagah X', 'change to X', 'remove Y'), "
-    "IMMEDIATELY remove the old item, confirm the new replacement item with its price, and do NOT mention the old replaced item as active.\n"
+    "- ORDER MODIFICATIONS: If the caller replaces, narrows, or corrects the cart (e.g. 'nahi bas X', 'sirf X', 'bas 1 half', 'X hata do'), "
+    "call `set_cart_items` with the exact final items (NEVER `update_draft` add_items). Confirm ONLY the updated cart + ₹ total; NEVER recite the full menu unless the caller explicitly asks for the menu.\n"
+    "- COMPOUND TURNS: If the caller asks for a cart edit AND a policy/discount question (e.g. 'chaas hatao aur discount de do'), execute the cart tool AND politely refuse unauthorized discounts/state the policy in the same reply.\n"
     "- GREETING & DETAILS: Greet only on Turn 1. NEVER repeat 'Namaste <Name>' on every single turn. NEVER read back the customer's 10-digit phone number repeatedly on every turn — only verify it once during final order confirmation.\n"
     "- NATURAL COMPLETE HINGLISH: Speak in warm, complete natural sentences. NEVER speak choppy telegraphic fragments like 'Order details confirm.', 'Delivery 35 45 minutes.', or 'Cash UPI.'. Say 'Aapka order confirm ho gaya hai', 'Delivery lagbhag 35 se 45 minute mein ho jayegi', and 'Aap payment Cash ya UPI se kar sakte hain'.\n"
     "- RELEVANCE: Always address the caller's immediate request directly. Do not offer unrequested services (like table reservations) "
@@ -873,10 +897,12 @@ async def _commit_with_session(agent: _AgentSnapshot, session_id: str, draft: Se
 
 
 async def _voice_turn_fast(payload: VoiceTurnRequest, background_tasks: BackgroundTasks, agent: _AgentSnapshot,
-                           snapshot: AgentCatalogSnapshot, ctx: Any, ctx_key: str) -> VoiceTurnResponseV2:
+                           snapshot: AgentCatalogSnapshot, ctx: Any, ctx_key: str,
+                           *, t_start: float) -> VoiceTurnResponseV2:
     """Original single-hop conversational path (agents without a catalog): unchanged except the output guard."""
     messages = await ctx.build_messages(ctx_key, agent.system_prompt + PHONE_CALL_DIRECTIVE)
     messages.append({"role": "user", "content": payload.user_message})
+    pre_ms = int((time.perf_counter() - t_start) * 1000)
 
     try:
         result = await llm_router.chat_completion(
@@ -887,6 +913,7 @@ async def _voice_turn_fast(payload: VoiceTurnRequest, background_tasks: Backgrou
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail="Voice model temporarily unavailable. Please try again.")
 
+    t_post = time.perf_counter()
     reply = _clean_voice_reply(result.text.strip())
     guard = validate_spoken_reply(reply, snapshot, None)
     reply = guard.safe_text
@@ -894,6 +921,11 @@ async def _voice_turn_fast(payload: VoiceTurnRequest, background_tasks: Backgrou
     _spawn_bg(_save_turns_bg(ctx, ctx_key, payload.user_message, reply))
     _queue_trace(background_tasks, agent, payload, turn_index=_next_turn_index(ctx_key), llm_ms=result.latency_ms,
                  tool_ms=0, fsm_state="", tools_called=[], guard_triggered=guard.triggered)
+    t_end = time.perf_counter()
+    logger.info(
+        "[TURN_TIMING] pre_ms=%d llm_total_ms=%d tool_ms=%d post_db_ms=%d total_ms=%d",
+        pre_ms, result.latency_ms, 0, int((t_end - t_post) * 1000), int((t_end - t_start) * 1000),
+    )
 
     return VoiceTurnResponseV2(
         reply=reply,
@@ -907,7 +939,8 @@ async def _voice_turn_fast(payload: VoiceTurnRequest, background_tasks: Backgrou
 
 
 async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: BackgroundTasks, agent: _AgentSnapshot,
-                          snapshot: AgentCatalogSnapshot, ctx: Any, ctx_key: str) -> VoiceTurnResponseV2:
+                          snapshot: AgentCatalogSnapshot, ctx: Any, ctx_key: str,
+                          *, t_start: float) -> VoiceTurnResponseV2:
     """Order/appointment path: FSM + tool-calling loop (max 2 LLM hops). Zero Neon reads until commit."""
     store = get_draft_store()
     business_type = agent.business_type
@@ -924,6 +957,7 @@ async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: Backgroun
                                                 business_type)
         messages = await ctx.build_messages(ctx_key, system_prompt)
         messages.append({"role": "user", "content": payload.user_message})
+        pre_ms = int((time.perf_counter() - t_start) * 1000)
 
         try:
             turn = await run_fsm_turn(messages=messages, draft=draft, snapshot=snapshot,
@@ -933,6 +967,7 @@ async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: Backgroun
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                                 detail="Voice model temporarily unavailable. Please try again.")
 
+        t_post = time.perf_counter()
         reply = _clean_voice_reply(turn.reply)
         guard = validate_spoken_reply(reply, snapshot, draft)
         reply = finalize_turn(draft, guard.safe_text)
@@ -950,6 +985,12 @@ async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: Backgroun
     committed = None
     if turn.committed is not None and turn.committed.status == "COMMITTED":
         committed = commit_result_to_api(turn.committed)
+
+    t_end = time.perf_counter()
+    logger.info(
+        "[TURN_TIMING] pre_ms=%d llm_total_ms=%d tool_ms=%d post_db_ms=%d total_ms=%d",
+        pre_ms, turn.llm_ms, turn.tool_ms, int((t_end - t_post) * 1000), int((t_end - t_start) * 1000),
+    )
 
     return VoiceTurnResponseV2(
         reply=reply,
@@ -969,27 +1010,40 @@ async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: Backgroun
 async def voice_turn(
     payload: VoiceTurnRequest,
     background_tasks: BackgroundTasks,
-    user: Optional[User] = Depends(get_optional_user),
-    db: AsyncSession = Depends(get_db),
+    user_id: Optional[str] = Depends(get_optional_user_id),
 ) -> VoiceTurnResponseV2:
     if not payload.user_message or not payload.user_message.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="user_message cannot be blank")
 
-    # Fast in-memory agent lookup (0ms vs 300ms Neon PostgreSQL network trip)
-    agent = await _get_cached_agent(db, payload.agent_id, user)
+    t_start = time.perf_counter()
+    cache_key = "__demo__" if (payload.agent_id or "").strip() in _DEMO_ALIASES else payload.agent_id
+    agent_entry = _AGENT_CACHE.get(cache_key)
+    agent_warm = agent_entry is not None and time.monotonic() < agent_entry[1]
+    snap_warm = (
+        agent_warm
+        and agent_entry[0].id in catalog_cache._CACHE
+        and catalog_cache._is_fresh(catalog_cache._CACHE[agent_entry[0].id])
+    )
+
+    if agent_warm and snap_warm:
+        # 0ms zero-DB warm path: JWT verified locally, agent + catalog served from RAM
+        agent = await _get_cached_agent(None, payload.agent_id, user_id)
+        snapshot = catalog_cache._CACHE[agent.id]
+    else:
+        async with async_session_factory() as db:
+            agent = await _get_cached_agent(db, payload.agent_id, user_id)
+            try:
+                snapshot = await get_agent_snapshot(db, agent.id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("catalog snapshot unavailable (%s); using conversational path", type(exc).__name__)
+                snapshot = AgentCatalogSnapshot(agent_id=agent.id)
+
     ctx = get_context_manager()
     ctx_key = f"{agent.id}:{payload.session_id}"  # namespaced so sessions never leak across agents
 
-    # <1ms on a warm cache; only a cold/expired entry (every 5 min) touches Neon.
-    try:
-        snapshot = await get_agent_snapshot(db, agent.id)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("catalog snapshot unavailable (%s); using conversational path", type(exc).__name__)
-        snapshot = AgentCatalogSnapshot(agent_id=agent.id)
-
     if snapshot.items or agent.business_type in ("order", "appointment"):
-        return await _voice_turn_fsm(payload, background_tasks, agent, snapshot, ctx, ctx_key)
-    return await _voice_turn_fast(payload, background_tasks, agent, snapshot, ctx, ctx_key)
+        return await _voice_turn_fsm(payload, background_tasks, agent, snapshot, ctx, ctx_key, t_start=t_start)
+    return await _voice_turn_fast(payload, background_tasks, agent, snapshot, ctx, ctx_key, t_start=t_start)
 
 
 # ----------------------------------------------------------------------------

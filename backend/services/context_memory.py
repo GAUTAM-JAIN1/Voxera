@@ -98,9 +98,9 @@ class _RedisBackend:
         self._r = aioredis.from_url(
             redis_url,
             decode_responses=True,
-            socket_timeout=3.0,
-            socket_connect_timeout=3.0,
-            health_check_interval=30,
+            socket_timeout=1.5,
+            socket_connect_timeout=1.5,
+            health_check_interval=0,
         )
 
     @staticmethod
@@ -199,12 +199,35 @@ class ContextWindowManager:
         return "redis" if self._redis else "memory"
 
     async def _call(self, method: str, *args: Any) -> Any:
+        if method == "read":
+            sid = args[0]
+            # RAM-first mirror (0ms on active sessions); cold miss checks Redis with a hard 1.5s cap.
+            if sid in self._memory._data:
+                return await self._memory.read(*args)
+            if self._redis is not None:
+                try:
+                    turns, summary = await asyncio.wait_for(self._redis.read(*args), timeout=1.5)
+                    self._memory._data[sid] = {
+                        "turns": list(turns),
+                        "summary": summary,
+                        "expires": time.time() + self.ttl,
+                    }
+                    return turns, summary
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Redis read failed/timed out (%s); using memory.", type(exc).__name__)
+            return await self._memory.read(*args)
+
+        # Write operations: update RAM mirror immediately (0ms), then mirror to Redis (1.5s cap, fail-open).
+        mem_res = await getattr(self._memory, method)(*args)
         if self._redis is not None:
             try:
-                return await getattr(self._redis, method)(*args)
+                redis_res = await asyncio.wait_for(getattr(self._redis, method)(*args), timeout=1.5)
+                if method == "append_turn" and mem_res:
+                    return mem_res
+                return redis_res if method != "append_turn" else mem_res
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Redis %s failed (%s); falling back to memory for this call.", method, exc)
-        return await getattr(self._memory, method)(*args)
+                logger.warning("Redis %s failed/timed out (%s); RAM mirror keeps session alive.", method, type(exc).__name__)
+        return mem_res
 
     # ---- public API ----
 

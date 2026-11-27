@@ -30,7 +30,7 @@ DEFAULT_DEEPGRAM_TTS_MODEL = "aura-asteria-en"         # Conversational female
 
 STRICT_INDIAN_VOICE = os.getenv("VOXERA_TTS_STRICT_INDIAN", "1").strip().lower() not in ("0", "false", "no", "off")
 _INDIAN_VOICE_RE = re.compile(r"^(hi|en)-IN-\w+Neural$")
-EDGE_ATTEMPT_TIMEOUT_S = 5.5  # per attempt; 2 attempts max
+EDGE_ATTEMPT_TIMEOUT_S = 6.0  # per attempt; 2 attempts max
 
 _WHISPER_PROMPT = ("Indian Hinglish customer conversation in Roman script: bhaiya menu mein kya hai, "
                    "price kitna hai, booking, service, order, table, rate.")
@@ -262,19 +262,53 @@ async def transcribe_audio(
 # TTS Synthesis (Edge-TTS Primary -> ElevenLabs -> Deepgram Aura)
 # ----------------------------------------------------------------------------
 
-async def _edge_attempt(text: str, voice: str, rate: str, timeout: float) -> bytes:
-    async def _run() -> bytes:
-        comm = edge_tts.Communicate(text, voice, rate=rate)
-        buf = bytearray()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                buf.extend(chunk["data"])
-        return bytes(buf)
+_edge_semaphore: Optional[asyncio.Semaphore] = None
 
-    audio = await asyncio.wait_for(_run(), timeout=timeout)
-    if len(audio) < 100:
-        raise VoiceServiceError("Edge-TTS returned empty audio")
-    return audio
+
+def _get_edge_semaphore() -> asyncio.Semaphore:
+    global _edge_semaphore
+    if _edge_semaphore is None:
+        _edge_semaphore = asyncio.Semaphore(2)
+    return _edge_semaphore
+
+
+async def _edge_attempt(text: str, voice: str, rate: str, timeout: float) -> bytes:
+    sem = _get_edge_semaphore()
+    async with sem:
+        async def _run() -> bytes:
+            comm = edge_tts.Communicate(text, voice, rate=rate)
+            buf = bytearray()
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    buf.extend(chunk["data"])
+            return bytes(buf)
+
+        audio = await asyncio.wait_for(_run(), timeout=timeout)
+        if len(audio) < 100:
+            raise VoiceServiceError("Edge-TTS returned empty audio")
+        return audio
+
+
+def _gtts_sync(text: str) -> bytes:
+    from gtts import gTTS
+    fp = io.BytesIO()
+    tts = gTTS(text=text, lang="hi", tld="co.in")
+    tts.write_to_fp(fp)
+    return fp.getvalue()
+
+
+async def synthesize_speech_gtts(clean_text: str) -> Tuple[bytes, int]:
+    """Server-side Indian fallback (gTTS lang=hi, tld=co.in) if Edge-TTS fails."""
+    t0 = time.monotonic()
+    try:
+        audio = await asyncio.to_thread(_gtts_sync, clean_text)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        if len(audio) < 100:
+            raise VoiceServiceError("gTTS returned empty audio")
+        logger.info("gTTS Indian fallback ok: %d bytes (%dms)", len(audio), latency_ms)
+        return audio, latency_ms
+    except Exception as exc:
+        raise VoiceServiceError(f"gTTS fallback failed: {exc}") from exc
 
 
 async def synthesize_speech_edge_tts(
@@ -296,8 +330,10 @@ async def synthesize_speech_edge_tts(
             return audio, latency_ms
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            logger.warning("Edge-TTS attempt %d/2 failed (voice=%s, chars=%d): %s: %s",
-                           attempt, voice, len(clean_text), type(exc).__name__, exc)
+            logger.warning(
+                "Edge-TTS attempt %d/2 failed (voice=%s, rate=%s, chars=%d, text=%r): %s: %s",
+                attempt, voice, eff_rate, len(clean_text), clean_text[:60], type(exc).__name__, exc,
+            )
             if attempt == 1:
                 await asyncio.sleep(0.15)
 
@@ -432,10 +468,19 @@ async def synthesize_speech(
             logger.warning("Primary Edge-TTS failed (%s). Cooldown %.0fs; trying fallbacks...", exc, EDGE_COOLDOWN_SECONDS)
 
     if strict:
-        raise VoiceServiceError(
-            "Edge-TTS unavailable; strict Indian-voice mode blocks English-accent fallbacks "
-            "(client falls back to the browser hi-IN voice)"
-        )
+        try:
+            audio, lat = await synthesize_speech_gtts(clean_text)
+            if len(_TTS_CACHE) >= _MAX_TTS_CACHE_ENTRIES:
+                oldest_key = min(_TTS_CACHE, key=lambda k: _TTS_CACHE[k][1])
+                _TTS_CACHE.pop(oldest_key, None)
+            _TTS_CACHE[cache_key] = (audio, now)
+            return audio, lat, "gtts"
+        except Exception as gtts_err:
+            logger.warning("gTTS fallback failed (%s). Raising Indian-voice error.", gtts_err)
+            raise VoiceServiceError(
+                "Edge-TTS and gTTS unavailable; strict Indian-voice mode blocks English-accent fallbacks "
+                "(client falls back to the browser hi-IN voice)"
+            ) from gtts_err
 
     # 2. Secondary: ElevenLabs (30-min cooldown on failure)
     if _eleven_ok():

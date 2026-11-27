@@ -181,3 +181,17 @@ async def get_optional_user(
         return await _user_from_credentials(credentials, db)
     except HTTPException:
         return None
+
+
+async def get_optional_user_id(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> Optional[str]:
+    """Zero-DB JWT extraction: returns verified user_id (sub) or None with 0ms DB overhead."""
+    if credentials is None or not credentials.credentials:
+        return None
+    try:
+        claims = decode_access_token(credentials.credentials)
+        sub = claims.get("sub")
+        return str(sub) if sub else None
+    except HTTPException:
+        return None

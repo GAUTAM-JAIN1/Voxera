@@ -78,18 +78,17 @@ COMBAT_WORKER = "combat_worker"
 SUMMARIZER = "summarizer"
 
 PROFILE_CHAINS: Dict[str, Sequence[Target]] = {
-    # Voice: fast verified models first (Groq 20B/Qwen/120B, zero 404 failover delay)
+    # Voice: verified active Groq models first (with reasoning_effort="low" for sub-second speed, zero 404 delay)
     VOICE_REALTIME: (GROQ_20B, GROQ_QWEN, GROQ_120B, GEMINI_FLASH),
     BUILDER_AND_JUDGE: (GROQ_120B, GROQ_20B, GROQ_QWEN, GROQ_70B, GEMINI_FLASH, CEREBRAS_70B),
     COMBAT_WORKER: (GROQ_20B, GROQ_QWEN, GROQ_120B, GROQ_70B, CEREBRAS_70B, GEMINI_FLASH),
     SUMMARIZER: (GROQ_QWEN, GROQ_20B, GROQ_120B, GROQ_8B, CEREBRAS_70B, GEMINI_FLASH),
 }
 
-# Tool-calling chains: fast NON-reasoning models only (reasoning models leak thinking tokens and
-# are slower). Run `python backend/scripts/probe_groq_tools.py` and reorder this tuple by what
-# passes on your Groq tier.
-# Probe verified: GROQ_20B (646ms) -> GROQ_120B (717ms) -> GEMINI_FLASH (fallback)
+# Tool-calling chains: verified active models on this Groq tier (probed with probe_groq_tools.py).
+# reasoning_effort="low" keeps gpt-oss-20b/120b at ~500-750ms without 4s reasoning stalls or 404 failovers.
 VOICE_TOOL_CHAIN: Sequence[Target] = (GROQ_20B, GROQ_120B, GEMINI_FLASH)
+VOICE_FAST_TEXT_CHAIN: Sequence[Target] = (GROQ_20B, GROQ_120B, GEMINI_FLASH)
 TOOL_CHAINS: Dict[str, Sequence[Target]] = {VOICE_REALTIME: VOICE_TOOL_CHAIN}
 
 DEFAULT_TIMEOUTS: Dict[str, float] = {
@@ -498,7 +497,15 @@ async def _tool_call_once(
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = tool_choice
-    resp = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
+    if target.provider == "groq" and "gpt-oss" in target.model:
+        kwargs["extra_body"] = {"reasoning_effort": "low"}
+    try:
+        resp = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
+    except openai.BadRequestError:
+        if "extra_body" not in kwargs:
+            raise
+        kwargs.pop("extra_body", None)
+        resp = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
 
     msg = resp.choices[0].message if resp.choices else None
     if msg is None:
@@ -558,7 +565,8 @@ async def chat_with_tools(
     `tool_use_failed` is recovered (no-tools retry on the same model), then provider failover."""
     if profile not in TOOL_CHAINS:
         raise ValueError(f"No tool-calling chain for profile {profile!r}")
-    chain = _filter_chain(TOOL_CHAINS[profile])
+    base_chain = TOOL_CHAINS[profile] if tools else (VOICE_FAST_TEXT_CHAIN if profile == VOICE_REALTIME else TOOL_CHAINS[profile])
+    chain = _filter_chain(base_chain)
     if not chain:
         raise LLMRouterError("No LLM provider configured (set GROQ_API_KEY or GEMINI_API_KEY).")
     eff_timeout = timeout if timeout is not None else DEFAULT_TIMEOUTS[profile]

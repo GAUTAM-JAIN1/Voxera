@@ -1,10 +1,9 @@
 import { WS_BASE } from "@/lib/api";
 import { vlog, vwarn } from "@/lib/voiceLoop";
 
-const TARGET_RATE = 16000;
-const CHUNK_SAMPLES = 1600; // 100ms @ 16kHz
 const KEEPALIVE_MS = 5000;
 const CONNECT_TIMEOUT_MS = 5000;
+const UTTERANCE_FLUSH_MS = 1400;
 
 const WORKLET_SRC = `
 class VxPcmTap extends AudioWorkletProcessor {
@@ -17,35 +16,10 @@ class VxPcmTap extends AudioWorkletProcessor {
 registerProcessor("vx-pcm-tap", VxPcmTap);
 `;
 
-/** Streaming linear-interpolation resampler (keeps fractional phase + tail between pushes). */
-class LinearResampler {
-  private buf = new Float32Array(0);
-  private pos = 0;
-  constructor(private inRate: number, private outRate: number) {}
-  reset() { this.buf = new Float32Array(0); this.pos = 0; }
-  push(input: Float32Array): Float32Array {
-    const merged = new Float32Array(this.buf.length + input.length);
-    merged.set(this.buf);
-    merged.set(input, this.buf.length);
-    const step = this.inRate / this.outRate;
-    const out: number[] = [];
-    let pos = this.pos;
-    while (pos + 1 < merged.length) {
-      const i = Math.floor(pos);
-      const f = pos - i;
-      out.push(merged[i] * (1 - f) + merged[i + 1] * f);
-      pos += step;
-    }
-    const consumed = Math.floor(pos);
-    this.buf = merged.slice(consumed);
-    this.pos = pos - consumed;
-    return Float32Array.from(out);
-  }
-}
-
 export interface DeepgramClientOptions {
   stream: MediaStream;
   ctx: AudioContext;
+  agentId?: string;
   startPaused?: boolean;
   onInterim?: (text: string) => void;
   onUtterance: (fullText: string) => void;
@@ -57,11 +31,12 @@ export class DeepgramStreamClient {
   private source: MediaStreamAudioSourceNode | null = null;
   private node: AudioWorkletNode | null = null;
   private sink: GainNode | null = null;
-  private resampler: LinearResampler;
-  private acc = new Int16Array(CHUNK_SAMPLES);
+  private chunkSamples: number;
+  private acc: Int16Array;
   private accLen = 0;
   private paused: boolean;
   private keepAliveTimer = 0;
+  private flushTimer = 0;
   private finals: string[] = [];
   private interim = "";
   private stopped = false;
@@ -69,7 +44,9 @@ export class DeepgramStreamClient {
 
   constructor(private opts: DeepgramClientOptions) {
     this.paused = !!opts.startPaused;
-    this.resampler = new LinearResampler(opts.ctx.sampleRate, TARGET_RATE);
+    const rate = opts.ctx.sampleRate || 48000;
+    this.chunkSamples = Math.round(rate * 0.1); // 100ms at native rate
+    this.acc = new Int16Array(this.chunkSamples);
   }
 
   get isOpen(): boolean {
@@ -78,7 +55,7 @@ export class DeepgramStreamClient {
 
   /** Resolves once the backend says Deepgram upstream is connected ("ready"). Rejects on any failure. */
   async connect(): Promise<void> {
-    const { ctx, stream } = this.opts;
+    const { ctx, stream, agentId } = this.opts;
     if (!ctx.audioWorklet) throw new Error("AudioWorklet unsupported");
 
     const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
@@ -89,7 +66,10 @@ export class DeepgramStreamClient {
     }
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`${WS_BASE}/ws/voice/stt`);
+      const sampleRate = ctx.sampleRate || 48000;
+      const params = new URLSearchParams({ sample_rate: String(sampleRate) });
+      if (agentId) params.set("agent_id", agentId);
+      const ws = new WebSocket(`${WS_BASE}/ws/voice/stt?${params.toString()}`);
       ws.binaryType = "arraybuffer";
       this.ws = ws;
       let settled = false;
@@ -126,14 +106,14 @@ export class DeepgramStreamClient {
     this.sink.connect(ctx.destination);
 
     if (this.paused) this.startKeepAlive();
-    vlog("deepgram: streaming ready", { inRate: ctx.sampleRate, paused: this.paused });
+    vlog("deepgram: streaming ready", { sampleRate: ctx.sampleRate, paused: this.paused });
   }
 
   pauseStreaming(): void {
     if (this.paused || this.stopped) return;
     this.paused = true;
+    this.clearFlushTimer();
     this.accLen = 0;
-    this.resampler.reset();
     this.finals = [];
     this.interim = "";
     this.startKeepAlive();
@@ -142,16 +122,17 @@ export class DeepgramStreamClient {
   resumeStreaming(): void {
     if (!this.paused || this.stopped) return;
     this.paused = false;
+    this.clearFlushTimer();
     this.stopKeepAlive();
     this.finals = [];
     this.interim = "";
     this.accLen = 0;
-    this.resampler.reset();
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.clearFlushTimer();
     this.stopKeepAlive();
     this.teardownAudio();
     const ws = this.ws;
@@ -186,18 +167,36 @@ export class DeepgramStreamClient {
 
   private onFrames(frames: Float32Array): void {
     if (this.paused || this.stopped || this.ws?.readyState !== WebSocket.OPEN) return;
-    const pcm = this.resampler.push(frames);
-    for (let i = 0; i < pcm.length; i++) {
-      const s = Math.max(-1, Math.min(1, pcm[i]));
+    for (let i = 0; i < frames.length; i++) {
+      const s = Math.max(-1, Math.min(1, frames[i]));
       this.acc[this.accLen++] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      if (this.accLen === CHUNK_SAMPLES) {
+      if (this.accLen === this.chunkSamples) {
         this.ws.send(this.acc.slice(0).buffer);
         this.accLen = 0;
       }
     }
   }
 
+  private clearFlushTimer(): void {
+    if (this.flushTimer) {
+      window.clearTimeout(this.flushTimer);
+      this.flushTimer = 0;
+    }
+  }
+
+  private scheduleFlushTimer(): void {
+    this.clearFlushTimer();
+    this.flushTimer = window.setTimeout(() => {
+      this.flushTimer = 0;
+      if (!this.paused && !this.stopped && this.finals.length) {
+        vlog("deepgram: 1400ms client flush timer triggered");
+        this.emitUtterance();
+      }
+    }, UTTERANCE_FLUSH_MS);
+  }
+
   private emitUtterance(): void {
+    this.clearFlushTimer();
     const full = this.finals.join(" ").replace(/\s+/g, " ").trim();
     this.finals = [];
     this.interim = "";
@@ -210,14 +209,22 @@ export class DeepgramStreamClient {
       case "interim":
         this.interim = msg.text || "";
         this.opts.onInterim?.([...this.finals, this.interim].join(" ").trim());
+        if (this.finals.length > 0 && this.flushTimer) {
+          this.scheduleFlushTimer();
+        }
         break;
       case "final":
         if (msg.text) this.finals.push(msg.text);
         this.interim = "";
         this.opts.onInterim?.(this.finals.join(" ").trim());
-        if (msg.speech_final && this.finals.length) this.emitUtterance();
+        if (msg.speech_final && this.finals.length) {
+          this.emitUtterance();
+        } else if (this.finals.length) {
+          this.scheduleFlushTimer();
+        }
         break;
       case "utterance_end":
+        this.clearFlushTimer();
         if (this.finals.length) this.emitUtterance();
         break;
       default:

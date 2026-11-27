@@ -214,7 +214,7 @@ export const AgentLiveSessionModal: React.FC = () => {
         let last: AudioBufferSourceNode | null = null;
 
         for (let i = 0; i < chunks.length; i++) {
-          start(i); start(i + 1); start(i + 2); // concurrency 3
+          start(i); start(i + 1); // concurrency 2
           let buffer: AudioBuffer;
           try {
             buffer = await bufs[i]!;
@@ -592,7 +592,10 @@ export const AgentLiveSessionModal: React.FC = () => {
   const connectDeepgram = useCallback(
     async (ctx: AudioContext, stream: MediaStream): Promise<DeepgramStreamClient | null> => {
       const client: DeepgramStreamClient = new DeepgramStreamClient({
-        stream, ctx, startPaused: true,
+        stream,
+        ctx,
+        agentId: activeLiveAgent?.id,
+        startPaused: true,
         onInterim: (t) => setInterim(t),
         onUtterance: (t) => void handleUtteranceRef.current(t),
         onClose: () => {
