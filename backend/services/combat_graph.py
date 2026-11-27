@@ -300,6 +300,7 @@ def agent_payload(agent: Agent, run: Optional[CombatRun] = None, *, detail: bool
         "domain": spec.get("business_name") or agent.name,
         "is_demo": bool(agent.is_demo),
         "user_id": agent.user_id,
+        "owner_id": agent.user_id,
         "claimed": agent.user_id is not None,
         "status": agent.status,
         "tone": agent.tone,

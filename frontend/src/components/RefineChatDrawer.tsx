@@ -2,8 +2,9 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Loader2, Lock, RefreshCw, RotateCcw, Send, ShieldAlert, X } from "lucide-react";
-import { useVoxeraStore } from "@/store/useVoxeraStore";
-import { getAuthToken } from "@/lib/api";
+import { useVoxeraStore, mapBackendAgentToWorkspace } from "@/store/useVoxeraStore";
+import { getAuthToken, claimAgentToWorkspace } from "@/lib/api";
+import { toast } from "sonner";
 import {
   RefineApiError, applyRefinement, getRefineState, getVersionDiff, proposeRefinement, rollbackAgentVersion,
   type ApplyResult, type DiffEntry, type PolicyItem, type RefineAction, type RefineProposal, type RefineState,
@@ -172,6 +173,7 @@ function DrawerBody({ onClose, agentId, agentName, onRefined }: Omit<RefineChatD
   const [confirmV, setConfirmV] = useState<number | null>(null);
   const [verBusy, setVerBusy] = useState(false);
   const [verMsg, setVerMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  const [claiming, setClaiming] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -184,6 +186,21 @@ function DrawerBody({ onClose, agentId, agentName, onRefined }: Omit<RefineChatD
       setLoading(false);
     }
   }, [agentId]);
+
+  const handleClaim = async () => {
+    setClaiming(true);
+    try {
+      const claimedAgent = await claimAgentToWorkspace(agentId);
+      const mapped = mapBackendAgentToWorkspace(claimedAgent);
+      useVoxeraStore.getState().addOrUpdateWorkspaceAgent(mapped);
+      await load();
+      toast.success("Agent claimed to your workspace!");
+    } catch (e) {
+      toast.error(errMsg(e));
+    } finally {
+      setClaiming(false);
+    }
+  };
 
   useEffect(() => { if (authed) void load(); }, [authed, load]);
   useEffect(() => {
@@ -318,7 +335,30 @@ function DrawerBody({ onClose, agentId, agentName, onRefined }: Omit<RefineChatD
 
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5" data-lenis-prevent>
             {!authed && <Box tone="amber" role="alert"><p className="font-semibold">Sign in to refine this agent.</p><Muted>Refinements are saved to your workspace, so an account is required.</Muted></Box>}
-            {authed && stateError && <Box tone="red" role="alert">{stateError}</Box>}
+            {authed && stateError && (
+              stateError.includes("isn't in your workspace") || stateError.includes("Claim it first") ? (
+                <Box tone="amber" role="alert">
+                  <div className="flex flex-col gap-2.5">
+                    <div>
+                      <p className="font-semibold" style={{ color: TONE.amber }}>Workspace Ownership Required</p>
+                      <Muted>{stateError}</Muted>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleClaim}
+                      disabled={claiming}
+                      className="flex w-fit items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition-all disabled:opacity-50"
+                      style={{ background: "var(--accent-emerald)" }}
+                    >
+                      {claiming ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                      {claiming ? "Claiming agent..." : "Claim to My Workspace"}
+                    </button>
+                  </div>
+                </Box>
+              ) : (
+                <Box tone="red" role="alert">{stateError}</Box>
+              )
+            )}
 
             {authed && tab === "chat" && (
               <>

@@ -34,7 +34,37 @@ _STOPWORDS = {
     "mujhe", "mujhay", "hume", "humein", "chahiye", "chahie", "do", "dedo", "de", "dena",
     "deejiye", "dijiye", "ek", "please", "plz", "ji", "hai", "haina", "kya", "milega",
     "milegi", "mil", "sakta", "sakti", "hoga", "hogi", "the", "a", "an", "i", "want",
-    "need", "give", "me", "some", "please",
+    "need", "give", "me", "some", "please", "bhi", "aur", "toh", "to", "hata", "hatao",
+    "hatana", "hatado", "nikal", "nikalo", "cancel", "remove", "drop",
+}
+
+# Common Whisper STT phonetic misspellings & Devanagari script transliterations
+_PHONETIC_OR_DEVANAGARI_MAP = {
+    # Coke / Cold drink Whisper misspellings & Devanagari
+    "कोक": "coke",
+    "kok": "coke",
+    "cock": "coke",
+    "koke": "coke",
+    "koc": "coke",
+    "कोल्ड": "cold",
+    "ड्रिंक": "drink",
+    "पेप्सी": "pepsi",
+    # Food items
+    "बिरयानी": "biryani",
+    "चिकन": "chicken",
+    "मटन": "mutton",
+    "पनीर": "paneer",
+    "रोटी": "roti",
+    "नान": "naan",
+    "दाल": "dal",
+    "चावल": "rice",
+    "पानी": "water",
+    "बटर": "butter",
+    "मसाला": "masala",
+    "टिक्का": "tikka",
+    "कबाब": "kebab",
+    "हाफ": "half",
+    "फुल": "full",
 }
 
 
@@ -83,9 +113,14 @@ _WS_RE = re.compile(r"\s+")
 
 
 def normalize_mention(raw: str) -> str:
-    """Lowercases, strips punctuation, drops common Hinglish filler words, and crudely
-    singularizes plurals. Never raises; worst case returns a lowercased/trimmed string."""
-    text = _PUNCT_RE.sub(" ", (raw or "").lower())
+    """Lowercases, strips punctuation, normalizes phonetic/Devanagari menu terms,
+    drops common Hinglish filler words, and crudely singularizes plurals.
+    Never raises; worst case returns a lowercased/trimmed string."""
+    text = (raw or "").lower()
+    # Replace known Devanagari and phonetic misspellings before punctuation stripping
+    for k, v in _PHONETIC_OR_DEVANAGARI_MAP.items():
+        text = text.replace(k, f" {v} ")
+    text = _PUNCT_RE.sub(" ", text)
     tokens = _WS_RE.split(text.strip())
     tokens = [t for t in tokens if t]
     filtered = [t for t in tokens if t not in _STOPWORDS]

@@ -160,6 +160,7 @@ class AgentOut(BaseModel):
     domain: str = ""
     is_demo: bool = False
     user_id: Optional[str] = None
+    owner_id: Optional[str] = None
     claimed: bool = False
     status: str
     tone: str

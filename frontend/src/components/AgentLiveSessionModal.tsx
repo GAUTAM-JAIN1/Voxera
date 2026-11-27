@@ -9,15 +9,43 @@ import { RadialAudioTicks } from "@/components/RadialAudioTicks";
 import { RefineChatDrawer } from "@/components/RefineChatDrawer";
 import { useVoxeraStore } from "@/store/useVoxeraStore";
 import { sendVoiceTurn, transcribeAudio, synthesizeSpeech } from "@/lib/api";
+import { DeepgramStreamClient } from "@/lib/deepgramClient";
 import {
-  VAD,
-  VadTracker,
-  createAnalyserWithSink,
-  pickRecorderMime,
-  readRms,
-  vlog,
-  vwarn,
+  VAD, VadTracker, BargeInDetector, createAnalyserWithSink, pickRecorderMime, readRms,
+  speakWithBrowserIndianVoice, turnWarn, errMsg, isTimeoutError, vlog, vwarn,
 } from "@/lib/voiceLoop";
+
+const BARGE_IN_ENABLED = true;
+const LOCKED_VOICE = "hi-IN-SwaraNeural";
+type SpeakResult = "done" | "aborted";
+
+/** Sentence chunks for parallel TTS. Protects decimals (₹440.50), abbreviations (Rs. 50), ellipses. */
+export function splitIntoSpeakableChunks(text: string): string[] {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const P = "\u0001";
+  const protectedText = clean
+    .replace(/(\d)\.(\d)/g, `$1${P}$2`)
+    .replace(/\b(Rs|rs|Mr|Mrs|Ms|Dr|No|St|vs|approx)\.(?=\s)/g, `$1${P}`)
+    .replace(/\.{2,}/g, (m) => P.repeat(m.length));
+  const raw = (protectedText.match(/[^.?!।\n]+(?:[.?!।]+|$)/g) || [protectedText])
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+  const merged: string[] = [];
+  let carry = "";
+  for (const part of raw) {
+    const cur = carry ? `${carry} ${part}` : part;
+    if (words(cur) < 3) { carry = cur; continue; } // tiny fragment -> glue to next
+    merged.push(cur);
+    carry = "";
+  }
+  if (carry) {
+    if (merged.length) merged[merged.length - 1] += ` ${carry}`;
+    else merged.push(carry);
+  }
+  return merged.map((s) => s.split(P).join("."));
+}
 
 const DISPLAY: React.CSSProperties = { fontFamily: "var(--font-display, var(--font-sans))" };
 const MONO: React.CSSProperties = {
@@ -88,6 +116,7 @@ export const AgentLiveSessionModal: React.FC = () => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -102,6 +131,13 @@ export const AgentLiveSessionModal: React.FC = () => {
   const hasSpokenRef = useRef(false);
   const silenceStartRef = useRef<number | null>(null);
   const vadRef = useRef<VadTracker>(new VadTracker());
+  const bargeRef = useRef<BargeInDetector>(new BargeInDetector());
+  const callReadyRef = useRef(false);
+
+  const dgRef = useRef<DeepgramStreamClient | null>(null);
+  const abortSpeechRef = useRef<(() => void) | null>(null);
+  const ttfaT0Ref = useRef<number | null>(null);
+  const handleUtteranceRef = useRef<(t: string) => void>(() => {});
 
   useEffect(() => {
     vlog("state ->", sphereState);
@@ -131,80 +167,118 @@ export const AgentLiveSessionModal: React.FC = () => {
     return audioCtxRef.current;
   }, []);
 
-  // Speak with ElevenLabs REST TTS streamed into Web Audio Analyser
+  // Speak with ElevenLabs REST TTS streamed into Web Audio Analyser (Chunked parallel + gapless scheduling + abortable)
   const speakWithElevenLabs = useCallback(
-    async (text: string, voiceId?: string): Promise<void> => {
+    async (text: string, voiceId: string = LOCKED_VOICE): Promise<SpeakResult> => {
       const ctx = ensureAudioCtx();
-      if (!ctx) {
-        vwarn("tts: no AudioContext available");
-        return;
-      }
+      if (!ctx) { vwarn("tts: no AudioContext available"); return "done"; }
+      const chunks = splitIntoSpeakableChunks(text);
+      if (!chunks.length) return "done";
+
+      abortSpeechRef.current?.(); // never two speeches at once
+      const ac = new AbortController();
+      const scheduled: AudioBufferSourceNode[] = [];
+      let aborted = false;
+      let resolveDone: (() => void) | null = null;
+      const abort = () => {
+        if (aborted) return;
+        aborted = true;
+        ac.abort();
+        scheduled.forEach((s) => { try { s.onended = null; s.stop(); } catch {} try { s.disconnect(); } catch {} });
+        scheduled.length = 0;
+        currentAudioSourceRef.current = null;
+        resolveDone?.();
+      };
+      abortSpeechRef.current = abort;
+
       try {
-        if (ctx.state !== "running") {
-          await ctx.resume();
-          vlog("audioCtx resumed ->", ctx.state);
-        }
-
-        const t0 = performance.now();
-        const { audioBlob, latencyMs } = await synthesizeSpeech(text, voiceId);
-        setLiveTtsMs(latencyMs || Math.round(performance.now() - t0));
-        const arrayBuf = await audioBlob.arrayBuffer();
-        const buffer = await ctx.decodeAudioData(arrayBuf);
-        vlog("tts ready", { bytes: arrayBuf.byteLength, ms: Math.round(performance.now() - t0) });
-
+        if (ctx.state !== "running") await ctx.resume();
         const analyser = analyserRef.current ?? createAnalyserWithSink(ctx);
         analyserRef.current = analyser;
 
-        await new Promise<void>((resolve) => {
-          const sourceNode = ctx.createBufferSource();
-          let settled = false;
-          let guard = 0;
+        const t0 = performance.now();
+        const bufs: Array<Promise<AudioBuffer> | undefined> = [];
+        const start = (i: number) => {
+          if (i >= chunks.length || bufs[i]) return;
+          const p = (async () => {
+            const { audioBlob, latencyMs } = await synthesizeSpeech(chunks[i], voiceId, undefined, 15000, ac.signal);
+            if (i === 0) setLiveTtsMs(latencyMs || Math.round(performance.now() - t0));
+            return ctx.decodeAudioData(await audioBlob.arrayBuffer());
+          })();
+          p.catch(() => {}); // avoid unhandled-rejection noise for aborted prefetches
+          bufs[i] = p;
+        };
 
-          const finish = (why: string) => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(guard);
-            agentSpeakingRef.current = false;
-            if (currentAudioSourceRef.current === sourceNode) currentAudioSourceRef.current = null;
-            try {
-              sourceNode.disconnect();
-            } catch {}
-            // Always re-attach the mic (a muted track just yields silence) so the analyser is never orphaned.
-            if (streamRef.current && sourceRef.current) {
-              try {
-                sourceRef.current.connect(analyser);
-              } catch {}
-            }
-            vlog("tts playback end:", why);
-            resolve();
-          };
+        let nextStart = 0;
+        let first = true;
+        let last: AudioBufferSourceNode | null = null;
 
+        for (let i = 0; i < chunks.length; i++) {
+          start(i); start(i + 1); start(i + 2); // concurrency 3
+          let buffer: AudioBuffer;
           try {
-            sourceNode.buffer = buffer;
-            currentAudioSourceRef.current = sourceNode;
-            try {
-              sourceRef.current?.disconnect();
-            } catch {}
-            sourceNode.connect(analyser);
-            sourceNode.connect(ctx.destination);
-            agentSpeakingRef.current = true;
-            setSphereState("speaking");
-            sourceNode.onended = () => finish("ended");
-            // Watchdog: if the context gets suspended/interrupted, onended may never fire.
-            guard = window.setTimeout(() => finish("safety-timeout"), buffer.duration * 1000 + 2500);
-            sourceNode.start(0);
+            buffer = await bufs[i]!;
           } catch (e) {
-            console.error("[VoxeraVoice] playback setup failed", e);
-            finish("setup-error");
+            if (aborted) return "aborted";
+            if (i === 0) throw e;
+            vwarn("tts chunk failed, finishing with what is already queued", e);
+            break;
           }
+          if (aborted) return "aborted";
+
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.connect(analyser);
+          src.connect(ctx.destination);
+          const when = Math.max(ctx.currentTime + (first ? 0.02 : 0), nextStart); // gapless
+          if (first) {
+            // detach ONLY the VAD analyser; the mic stays on micAnalyser so barge-in keeps working
+            try { sourceRef.current?.disconnect(analyser); } catch {}
+            agentSpeakingRef.current = true;
+            bargeRef.current.begin(performance.now());
+            setSphereState("speaking");
+            if (ttfaT0Ref.current !== null) {
+              vlog("ttfa", {
+                ms: Math.round(performance.now() - ttfaT0Ref.current),
+                chunks: chunks.length,
+                firstChunkWords: chunks[0].split(/\s+/).length,
+              });
+              ttfaT0Ref.current = null;
+            }
+            first = false;
+          }
+          src.start(when);
+          nextStart = when + buffer.duration;
+          scheduled.push(src);
+          currentAudioSourceRef.current = src;
+          last = src;
+        }
+
+        if (!last) return "done";
+        const tail = last;
+        let guard = 0;
+        await new Promise<void>((resolve) => {
+          resolveDone = resolve;
+          tail.onended = () => resolve();
+          guard = window.setTimeout(resolve, Math.max(0, (nextStart - ctx.currentTime) * 1000) + 2500);
         });
+        window.clearTimeout(guard);
+        return aborted ? "aborted" : "done";
       } catch (err) {
-        console.warn("[VoxeraVoice] TTS failed, using timed fallback:", err);
-        const words = text.split(/\s+/).length;
+        if (aborted) return "aborted";
+        console.warn("[VoxeraVoice] TTS failed, falling back to browser Indian voice:", err);
         agentSpeakingRef.current = true;
         setSphereState("speaking");
-        await sleep(Math.max(1200, words * 280));
+        const ok = await speakWithBrowserIndianVoice(text);
+        if (!ok) await sleep(Math.max(1200, text.split(/\s+/).length * 280));
+        return "done";
+      } finally {
         agentSpeakingRef.current = false;
+        scheduled.forEach((s) => { try { s.disconnect(); } catch {} });
+        if (abortSpeechRef.current === abort) abortSpeechRef.current = null;
+        if (streamRef.current && sourceRef.current && analyserRef.current) {
+          try { sourceRef.current.connect(analyserRef.current); } catch {}
+        }
       }
     },
     [ensureAudioCtx]
@@ -213,6 +287,9 @@ export const AgentLiveSessionModal: React.FC = () => {
   // Clean stop all audio & call
   const stopAll = useCallback(() => {
     runIdRef.current += 1;
+    abortSpeechRef.current?.();
+    dgRef.current?.stop();
+    dgRef.current = null;
     inCallRef.current = false;
     isProcessingTurnRef.current = false;
     hasSpokenRef.current = false;
@@ -239,8 +316,14 @@ export const AgentLiveSessionModal: React.FC = () => {
     try {
       sourceRef.current?.disconnect();
     } catch {}
+    try {
+      micAnalyserRef.current?.disconnect();
+    } catch {}
     sourceRef.current = null;
     analyserRef.current = null;
+    micAnalyserRef.current = null;
+    callReadyRef.current = false;
+    try { window.speechSynthesis?.cancel(); } catch {}
 
     setInCall(false);
     setSphereState("idle");
@@ -288,54 +371,91 @@ export const AgentLiveSessionModal: React.FC = () => {
     }
 
     /** One full conversational turn: STT -> LLM -> TTS. ALWAYS releases the echo lock and re-arms the mic. */
-    const runTurn = async (audioBlob: Blob) => {
+    const runTurn = async (audioBlob: Blob, rec: { speechMs: number; recordMs: number }) => {
       const runId = runIdRef.current;
       const turnT0 = performance.now();
+      const t: Record<string, number> = {};
       isProcessingTurnRef.current = true;
       setSphereState("thinking");
       setInterim("Transcribing speech…");
+
+      const fail = (stage: string, reason: string, detail: Record<string, unknown>, ui: string) => {
+        turnWarn(stage, reason, {
+          ...detail,
+          recordMs: Math.round(rec.recordMs),
+          speechMs: Math.round(rec.speechMs),
+          blobBytes: audioBlob.size,
+          vadFloor: +vadRef.current.floor.toFixed(4),
+        });
+        setInterim(ui);
+        window.setTimeout(() => setInterim(""), 3500);
+      };
+
       try {
         // 1. STT
         const sttT0 = performance.now();
-        const sttRes = await transcribeAudio(audioBlob);
+        let sttRes: Awaited<ReturnType<typeof transcribeAudio>>;
+        try {
+          sttRes = await transcribeAudio(audioBlob, 9000);
+        } catch (e) {
+          if (runIdRef.current === runId) {
+            const to = isTimeoutError(e);
+            fail("stt", to ? "timeout_9s" : "request_failed", { error: errMsg(e) },
+              to ? "Speech service is slow — please repeat." : "Speech service error — please repeat.");
+          }
+          return;
+        }
         if (runIdRef.current !== runId) return;
-        const sttMs = Math.round(sttRes.stt_latency_ms || performance.now() - sttT0);
-        setLiveSttMs(sttMs);
+        t.sttRoundTrip = Math.round(performance.now() - sttT0);
+        setLiveSttMs(Math.round(sttRes.stt_latency_ms || t.sttRoundTrip));
         const userText = (sttRes.transcript || "").trim();
-        vlog("STT", { transcript: userText, confidence: sttRes.confidence, ms: sttMs });
         setInterim("");
         if (userText.length < 2) {
-          vlog("empty transcript -> back to listening");
+          fail("stt", "empty_transcript", {
+            confidence: sttRes.confidence,
+            serverSttMs: sttRes.stt_latency_ms,
+            note: "server filtered as silence/hallucination (grep 'Filtered Whisper silence') or audio was noise-only",
+          }, "Didn't catch that — listening...");
           return;
         }
         addCaption("user", userText);
 
         // 2. LLM
         const llmT0 = performance.now();
-        const turnRes = await sendVoiceTurn({
-          agent_id: activeLiveAgent?.id || "",
-          session_id: sessionIdRef.current,
-          user_message: userText,
-        });
-        if (runIdRef.current !== runId) return;
-        if (turnRes.committed_order?.public_code) {
-          setActiveReceiptOrder(turnRes.committed_order);
+        let turnRes: Awaited<ReturnType<typeof sendVoiceTurn>>;
+        try {
+          turnRes = await sendVoiceTurn(
+            { agent_id: activeLiveAgent?.id || "", session_id: sessionIdRef.current, user_message: userText },
+            12000
+          );
+        } catch (e) {
+          if (runIdRef.current === runId) {
+            const to = isTimeoutError(e);
+            fail("llm", to ? "timeout_12s" : "request_failed", { error: errMsg(e), userText },
+              to ? "Agent is taking too long — please repeat." : "Agent error — please repeat.");
+          }
+          return;
         }
-        const llmMs = Math.round(turnRes.latency_ms || performance.now() - llmT0);
+        if (runIdRef.current !== runId) return;
+        t.llmRoundTrip = Math.round(performance.now() - llmT0);
+        if (turnRes.committed_order?.public_code) setActiveReceiptOrder(turnRes.committed_order);
+        const llmMs = Math.round(turnRes.latency_ms || t.llmRoundTrip);
         setLiveLlmMs(llmMs);
         const reply = (turnRes.reply || turnRes.agent_reply || "").trim();
-        vlog("LLM", { reply, provider: turnRes.provider, model: turnRes.model, ms: llmMs });
-        if (!reply) throw new Error("Agent returned an empty reply");
+        if (!reply) {
+          fail("llm", "empty_reply", { provider: turnRes.provider, model: turnRes.model }, "Agent returned nothing — please repeat.");
+          return;
+        }
         addCaption("agent", reply, llmMs);
 
         // 3. TTS + playback
+        const ttsT0 = performance.now();
+        ttfaT0Ref.current = turnT0;
         await speakWithElevenLabs(reply);
-        vlog("turn complete", { totalMs: Math.round(performance.now() - turnT0) });
+        t.speakInclPlayback = Math.round(performance.now() - ttsT0);
+        vlog("turn timing", { ...t, totalMs: Math.round(performance.now() - turnT0) });
       } catch (err) {
-        console.error("[VoxeraVoice] turn failed:", err);
-        const msg = err instanceof Error ? err.message : "Voice turn failed";
-        setInterim(`⚠ ${msg.slice(0, 120)}`);
-        window.setTimeout(() => setInterim(""), 5000);
+        fail("turn", "unexpected", { error: errMsg(err) }, "Something went wrong — listening...");
       } finally {
         if (runIdRef.current === runId) {
           isProcessingTurnRef.current = false;
@@ -371,7 +491,13 @@ export const AgentLiveSessionModal: React.FC = () => {
       mr.onstop = () => {
         if (mediaRecorderRef.current === mr) mediaRecorderRef.current = null;
         if (!inCallRef.current) return;
-        if (isProcessingTurnRef.current || agentSpeakingRef.current) return;
+        if (isProcessingTurnRef.current || agentSpeakingRef.current) {
+          // If stopped while not processing a turn and not speaking, restart cycle
+          if (!isProcessingTurnRef.current && !agentSpeakingRef.current) {
+            startRecordingCycle();
+          }
+          return;
+        }
 
         const vad = vadRef.current;
         const bytes = chunks.reduce((n, b) => n + b.size, 0);
@@ -392,7 +518,8 @@ export const AgentLiveSessionModal: React.FC = () => {
           peakRms: +vad.peak.toFixed(3),
           speechMs: Math.round(vad.speechMs),
         });
-        void runTurn(blob);
+        const recordMs = performance.now() - vad.startedAt;
+        void runTurn(blob, { speechMs: vad.speechMs, recordMs });
       };
 
       mr.start(250);
@@ -405,7 +532,89 @@ export const AgentLiveSessionModal: React.FC = () => {
     }
   }, [activeLiveAgent?.id, addCaption, speakWithElevenLabs]);
 
-  // Mic amplitude loop (~30fps) -> bus + RMS VAD
+  const rearmListening = useCallback(
+    (delayMs = 150) => {
+      if (!inCallRef.current) return;
+      setSphereState(micOpenRef.current ? "listening" : "idle");
+      const dg = dgRef.current;
+      if (!dg) { startRecordingCycle(); return; } // MediaRecorder fallback path
+      window.setTimeout(() => {
+        if (inCallRef.current && dgRef.current === dg && micOpenRef.current &&
+            !isProcessingTurnRef.current && !agentSpeakingRef.current) {
+          dg.resumeStreaming();
+        }
+      }, delayMs);
+    },
+    [startRecordingCycle]
+  );
+
+  const handleUtterance = useCallback(
+    async (userText: string) => {
+      if (!inCallRef.current || isProcessingTurnRef.current || agentSpeakingRef.current) return;
+      const runId = runIdRef.current;
+      const t0 = performance.now(); // ~ speech_final arrival (endpointing 350ms after real speech end)
+      isProcessingTurnRef.current = true;
+      dgRef.current?.pauseStreaming();
+      setInterim("");
+      setSphereState("thinking");
+      addCaption("user", userText);
+      let aborted = false;
+      try {
+        const llmT0 = performance.now();
+        const turnRes = await Promise.race([
+          sendVoiceTurn({ agent_id: activeLiveAgent?.id || "", session_id: sessionIdRef.current, user_message: userText }),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("LLM response timeout (15s)")), 15000)),
+        ]);
+        if (runIdRef.current !== runId) return;
+        if (turnRes.committed_order?.public_code) setActiveReceiptOrder(turnRes.committed_order);
+        const llmMs = Math.round(turnRes.latency_ms || (performance.now() - llmT0));
+        setLiveLlmMs(llmMs);
+        const reply = (turnRes.reply || turnRes.agent_reply || "").trim();
+        if (!reply) throw new Error("Agent returned an empty reply");
+        addCaption("agent", reply, llmMs);
+        ttfaT0Ref.current = t0;
+        aborted = (await speakWithElevenLabs(reply)) === "aborted";
+      } catch (err) {
+        console.error("[VoxeraVoice] dg turn failed:", err);
+        setInterim("Didn't catch that — listening...");
+        window.setTimeout(() => setInterim(""), 3000);
+      } finally {
+        if (runIdRef.current === runId) {
+          isProcessingTurnRef.current = false;
+          rearmListening(aborted ? 0 : 150); // barge-in => resume mic immediately
+        }
+      }
+    },
+    [activeLiveAgent?.id, addCaption, rearmListening, speakWithElevenLabs]
+  );
+  handleUtteranceRef.current = handleUtterance;
+
+  const connectDeepgram = useCallback(
+    async (ctx: AudioContext, stream: MediaStream): Promise<DeepgramStreamClient | null> => {
+      const client: DeepgramStreamClient = new DeepgramStreamClient({
+        stream, ctx, startPaused: true,
+        onInterim: (t) => setInterim(t),
+        onUtterance: (t) => void handleUtteranceRef.current(t),
+        onClose: () => {
+          if (dgRef.current !== client) return;
+          dgRef.current = null;
+          vwarn("deepgram WS dropped mid-call -> MediaRecorder fallback");
+          if (inCallRef.current && !isProcessingTurnRef.current && !agentSpeakingRef.current) startRecordingCycle();
+        },
+      });
+      try {
+        await client.connect();
+        return client;
+      } catch (e) {
+        vwarn("deepgram unavailable, falling back to /api/voice/stt:", e);
+        client.stop();
+        return null;
+      }
+    },
+    [startRecordingCycle]
+  );
+
+  // Mic amplitude loop (~30fps) -> bus + RMS VAD + Barge-In
   useEffect(() => {
     if (!activeLiveAgent) return;
     const bus = busRef.current;
@@ -423,18 +632,19 @@ export const AgentLiveSessionModal: React.FC = () => {
       if (agentSpeakingRef.current) {
         const t = now / 1000;
         target = 0.25 + Math.abs(Math.sin(t * 7)) * 0.45;
-      } else if (analyserRef.current && (micOpenRef.current || agentSpeakingRef.current)) {
-        const analyser = analyserRef.current;
-        const buf = new Uint8Array(analyser.fftSize);
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
+        const micAn = micAnalyserRef.current;
+        // No `!isProcessingTurnRef` here: it is true for the whole TTS playback, which is why barge-in never fired.
+        if (BARGE_IN_ENABLED && inCallRef.current && micOpenRef.current && micAn) {
+          if (bargeRef.current.update(readRms(micAn), now)) {
+            vlog("barge-in");
+            abortSpeechRef.current?.(); // aborts pending TTS fetches + stops every scheduled chunk
+          }
         }
-        const rms = Math.sqrt(sum / buf.length);
+      } else if (analyserRef.current && micOpenRef.current) {
+        const rms = readRms(analyserRef.current);
         target = clamp(rms * 5.5, 0, 1);
-
+        const rec = mediaRecorderRef.current;
+        if (inCallRef.current && (!rec || rec.state !== "recording")) vadRef.current.observe(rms);
       }
 
       // VAD runs independently of the visual amplitude branch above.
@@ -535,6 +745,10 @@ export const AgentLiveSessionModal: React.FC = () => {
         const analyser = createAnalyserWithSink(ctx);
         source.connect(analyser);
 
+        const micAnalyser = createAnalyserWithSink(ctx);
+        source.connect(micAnalyser);
+        micAnalyserRef.current = micAnalyser;
+
         sourceRef.current = source;
         analyserRef.current = analyser;
       }
@@ -543,15 +757,66 @@ export const AgentLiveSessionModal: React.FC = () => {
       setInterim("Mic unavailable — allow microphone access, or use the text box.");
     }
 
+    if (analyserRef.current) {
+      const an = analyserRef.current;
+      const samples: number[] = [];
+      const until = performance.now() + 350;
+      while (performance.now() < until) {
+        samples.push(readRms(an));
+        await sleep(30);
+      }
+      if (runIdRef.current !== runId) return;
+      vadRef.current.seed(samples);
+      vlog("noise calibrated", {
+        floor: +vadRef.current.floor.toFixed(4),
+        on: +vadRef.current.onThreshold.toFixed(4),
+        off: +vadRef.current.offThreshold.toFixed(4),
+      });
+    }
+    callReadyRef.current = false;
+
+    // Deepgram handshake runs in parallel with the greeting (client starts paused: no echo of the greeting).
+    const dgReady: Promise<DeepgramStreamClient | null> =
+      ctx && streamRef.current ? connectDeepgram(ctx, streamRef.current) : Promise.resolve(null);
+
     // Initial greeting from the agent
-    const greeting = `Namaste! Main ${activeLiveAgent?.name || "Aanya"} bol rahi hu, ${activeLiveAgent?.domain || "customer service"} se. Kahiye, aaj aapki kya seva kar sakti hu?`;
+    const personaName = "Aanya";
+    const businessName = activeLiveAgent?.domain || activeLiveAgent?.name || "our service";
+    const greeting = `Namaste! Main ${personaName} bol rahi hu, ${businessName} se. Kahiye, aaj aapki kya seva kar sakti hu?`;
     addCaption("agent", greeting, 218);
     await speakWithElevenLabs(greeting);
 
-    if (runIdRef.current !== runId) return;
+    const dg = await dgReady;
+    if (runIdRef.current !== runId) { dg?.stop(); return; }
 
-    startRecordingCycle();
+    callReadyRef.current = true;
+    if (dg && dg.isOpen) {
+      dgRef.current = dg;
+      setSphereState("listening");
+      dg.resumeStreaming();
+      vlog("stt: deepgram streaming active");
+    } else {
+      dg?.stop();
+      vlog("stt: MediaRecorder + /api/voice/stt fallback active");
+      startRecordingCycle();
+    }
   };
+
+  // Recorder watchdog: ensures recorder never stays idle/dead after turn 1
+  useEffect(() => {
+    if (!inCall) return;
+    const id = window.setInterval(() => {
+      if (dgRef.current) return; // Never fire while Deepgram is active
+      if (!inCallRef.current || !callReadyRef.current) return;
+      if (isProcessingTurnRef.current || agentSpeakingRef.current) return;
+      const rec = mediaRecorderRef.current;
+      if (!rec || rec.state === "inactive") {
+        vwarn("watchdog: recorder idle, re-arming");
+        startRecordingCycle();
+      }
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [inCall, startRecordingCycle]);
 
   // Send user message through real backend voice turn with fallback
   const sendUserMessage = useCallback(
@@ -566,16 +831,20 @@ export const AgentLiveSessionModal: React.FC = () => {
       }
 
       isProcessingTurnRef.current = true;
+      dgRef.current?.pauseStreaming();
       addCaption("user", clean);
       setSphereState("thinking");
 
       const startTime = Date.now();
       try {
-        const res = await sendVoiceTurn({
-          agent_id: activeLiveAgent.id,
-          session_id: sessionIdRef.current,
-          user_message: clean,
-        });
+        const res = await sendVoiceTurn(
+          {
+            agent_id: activeLiveAgent.id,
+            session_id: sessionIdRef.current,
+            user_message: clean,
+          },
+          15000
+        );
         if (res.committed_order?.public_code) {
           setActiveReceiptOrder(res.committed_order);
         }
@@ -589,15 +858,16 @@ export const AgentLiveSessionModal: React.FC = () => {
         }
       } catch (err) {
         console.error("Modal typed message error:", err);
+        setInterim("Didn't catch that — listening...");
+        window.setTimeout(() => setInterim(""), 3000);
       } finally {
         isProcessingTurnRef.current = false;
         if (inCallRef.current) {
-          setSphereState(micOpenRef.current ? "listening" : "idle");
-          startRecordingCycle();
+          rearmListening(150);
         }
       }
     },
-    [activeLiveAgent, addCaption, muted, speakWithElevenLabs, startRecordingCycle]
+    [activeLiveAgent, addCaption, muted, rearmListening, speakWithElevenLabs]
   );
 
   // Send Typed message
@@ -803,6 +1073,11 @@ export const AgentLiveSessionModal: React.FC = () => {
                     const next = !muted;
                     setMuted(next);
                     micOpenRef.current = !next;
+                    const dg = dgRef.current;
+                    if (dg) {
+                      if (next) dg.pauseStreaming();
+                      else if (!isProcessingTurnRef.current && !agentSpeakingRef.current) dg.resumeStreaming();
+                    }
                   }}
                   className={`flex cursor-pointer select-none items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-medium backdrop-blur-md transition-all ${
                     muted

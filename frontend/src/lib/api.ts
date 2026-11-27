@@ -8,6 +8,8 @@ export const API_BASE = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 ).replace(/\/+$/, "");
 
+export const WS_BASE = API_BASE.replace(/^http/i, "ws"); // https->wss, http->ws
+
 const AUTH_TOKEN_KEY = "voxera_auth_token";
 
 // ----------------------------------------------------------------------------
@@ -60,18 +62,30 @@ function authHeaders(): Record<string, string> {
 // Fetch helpers: hard timeouts (a hung request must never freeze the voice loop) + readable errors
 // ----------------------------------------------------------------------------
 
-async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
   const ctrl = new AbortController();
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     return await fetch(input, { ...init, signal: ctrl.signal });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
+      if (externalSignal?.aborted) throw err; // caller-initiated abort, not a timeout
       throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -448,26 +462,17 @@ export async function deleteAgent(
 }
 
 export async function sendVoiceTurn(
-  payload: VoiceTurnRequest
+  payload: VoiceTurnRequest,
+  timeoutMs = 30000
 ): Promise<VoiceTurnResponse> {
   const res = await fetchWithTimeout(
     `${API_BASE}/api/voice/turn`,
-    {
-      method: "POST",
-      headers: {
-        ...authHeaders(),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    },
-    30000
+    { method: "POST", headers: { ...authHeaders(), "Content-Type": "application/json" }, body: JSON.stringify(payload) },
+    timeoutMs
   );
   if (!res.ok) throw new Error(await readError(res, "Voice service temporarily unavailable"));
   const data = await res.json();
-  return {
-    ...data,
-    agent_reply: data.reply || data.agent_reply || "",
-  };
+  return { ...data, agent_reply: data.reply || data.agent_reply || "" };
 }
 
 // ----------------------------------------------------------------------------
@@ -574,10 +579,10 @@ export interface STTResponse {
   stt_latency_ms: number;
 }
 
-export async function transcribeAudio(blob: Blob): Promise<STTResponse> {
+export async function transcribeAudio(blob: Blob, timeoutMs = 15000): Promise<STTResponse> {
   const formData = new FormData();
   formData.append("file", blob, audioFilename(blob));
-  const res = await fetchWithTimeout(`${API_BASE}/api/voice/stt`, { method: "POST", body: formData }, 15000);
+  const res = await fetchWithTimeout(`${API_BASE}/api/voice/stt`, { method: "POST", body: formData }, timeoutMs);
   if (!res.ok) throw new Error(await readError(res, "STT request failed"));
   return res.json();
 }
@@ -585,20 +590,28 @@ export async function transcribeAudio(blob: Blob): Promise<STTResponse> {
 export async function synthesizeSpeech(
   text: string,
   voiceId?: string,
-  rate?: string
-): Promise<{ audioBlob: Blob; latencyMs: number }> {
+  rate?: string,
+  timeoutMsOrSignal: number | AbortSignal = 15000,
+  signal?: AbortSignal
+): Promise<{ audioBlob: Blob; latencyMs: number; provider: string }> {
+  let timeoutMs = 15000;
+  let abortSignal = signal;
+  if (typeof timeoutMsOrSignal === "number") {
+    timeoutMs = timeoutMsOrSignal;
+  } else if (timeoutMsOrSignal instanceof AbortSignal) {
+    abortSignal = timeoutMsOrSignal;
+  }
   const res = await fetchWithTimeout(
     `${API_BASE}/api/voice/tts`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice_id: voiceId, rate }),
-    },
-    20000
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, voice_id: voiceId, rate }) },
+    timeoutMs,
+    abortSignal
   );
   if (!res.ok) throw new Error(await readError(res, "TTS request failed"));
   const latencyHeader = res.headers.get("X-TTS-Latency-Ms");
-  const latencyMs = latencyHeader ? parseInt(latencyHeader, 10) : 0;
-  const audioBlob = await res.blob();
-  return { audioBlob, latencyMs };
+  return {
+    audioBlob: await res.blob(),
+    latencyMs: latencyHeader ? parseInt(latencyHeader, 10) : 0,
+    provider: res.headers.get("X-TTS-Provider") || "",
+  };
 }

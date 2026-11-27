@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import os
 import re
 import time
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import edge_tts
 import httpx
@@ -21,10 +22,26 @@ from backend.config import settings
 logger = logging.getLogger("voxera.voice_io")
 
 # Tested & verified working natural female voices
-DEFAULT_EDGE_TTS_VOICE = "en-IN-NeerjaNeural"         # Crisp, natural Indian Hinglish voice
+DEFAULT_EDGE_TTS_VOICE = "hi-IN-SwaraNeural"          # Crisp, natural bilingual Indian Hinglish voice
+DEFAULT_EDGE_TTS_RATE = "+12%"                        # Crisp conversational telephone tempo
 DEFAULT_ELEVENLABS_VOICE_ID = "EXAVITQu4vr4xnSDxMaL"  # Sarah - Confident female
 DEFAULT_ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"      # Multilingual v2.5
 DEFAULT_DEEPGRAM_TTS_MODEL = "aura-asteria-en"         # Conversational female
+
+STRICT_INDIAN_VOICE = os.getenv("VOXERA_TTS_STRICT_INDIAN", "1").strip().lower() not in ("0", "false", "no", "off")
+_INDIAN_VOICE_RE = re.compile(r"^(hi|en)-IN-\w+Neural$")
+EDGE_ATTEMPT_TIMEOUT_S = 5.5  # per attempt; 2 attempts max
+
+_WHISPER_PROMPT = ("Indian Hinglish customer conversation in Roman script: bhaiya menu mein kya hai, "
+                   "price kitna hai, booking, service, order, table, rate.")
+
+
+def _resolve_edge_voice(voice_id: Optional[str]) -> str:
+    v = (voice_id or "").strip()
+    if STRICT_INDIAN_VOICE:
+        return v if _INDIAN_VOICE_RE.match(v) else DEFAULT_EDGE_TTS_VOICE
+    return v if (v and ("Neural" in v or "-" in v)) else DEFAULT_EDGE_TTS_VOICE
+
 
 # Cooldown circuit breaker: skips ElevenLabs on quota/auth failure for 30 minutes
 _elevenlabs_cooldown_until: float = 0.0
@@ -46,8 +63,8 @@ def _get_client() -> httpx.AsyncClient:
     global _shared_client
     if _shared_client is None or _shared_client.is_closed:
         _shared_client = httpx.AsyncClient(
-            timeout=15.0,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=30.0),
+            timeout=httpx.Timeout(15.0, connect=4.0),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=8.0),
         )
     return _shared_client
 
@@ -84,7 +101,9 @@ def sanitize_for_tts(text: str) -> str:
     t = t.replace("₹", " rupees ")
     t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)  # 1,200 -> 1200 so TTS says "twelve hundred"
 
-    # 2. Symbols to spoken words
+    # 2. Symbols & ranges to spoken words
+    t = re.sub(r"(\d+)\s*[-–—]\s*(\d+)", r"\1 se \2", t)  # 35-45 -> 35 se 45
+    t = re.sub(r"(\w+)\s*/\s*(\w+)", r"\1 ya \2", t)      # Cash/UPI -> Cash ya UPI
     t = t.replace("&", " and ")
     t = t.replace("@", " at ")
     t = t.replace("%", " percent ")
@@ -130,11 +149,12 @@ async def transcribe_audio_groq_whisper(
         "model": "whisper-large-v3-turbo",
         "temperature": "0",
         "response_format": "verbose_json",
-        "prompt": "Indian Hinglish customer conversation in Roman script: bhaiya menu mein kya hai, price kitna hai, booking, service, order, table, rate.",
+        "prompt": _WHISPER_PROMPT,
     }
 
     t0 = time.monotonic()
-    resp = await client.post(url, headers=headers, files=files, data=data)
+    resp = await client.post(url, headers=headers, files=files, data=data,
+                             timeout=httpx.Timeout(4.0, connect=2.0))
     latency_ms = int((time.monotonic() - t0) * 1000)
 
     if resp.status_code != 200:
@@ -156,6 +176,9 @@ async def transcribe_audio_groq_whisper(
         # wrongly drops quiet / accented Hinglish speech.
         if avg_no_speech > 0.6 and avg_logprob < -1.0:
             logger.info("Filtered Whisper silence (no_speech=%.2f logprob=%.2f): %r", avg_no_speech, avg_logprob, transcript)
+            return "", 0.0, latency_ms
+        if avg_no_speech > 0.3 and len(clean_lower) >= 8 and clean_lower in _WHISPER_PROMPT.lower():
+            logger.info("Filtered Whisper prompt-echo (no_speech=%.2f): %r", avg_no_speech, transcript)
             return "", 0.0, latency_ms
 
     confidence = 0.95
@@ -239,52 +262,52 @@ async def transcribe_audio(
 # TTS Synthesis (Edge-TTS Primary -> ElevenLabs -> Deepgram Aura)
 # ----------------------------------------------------------------------------
 
+async def _edge_attempt(text: str, voice: str, rate: str, timeout: float) -> bytes:
+    async def _run() -> bytes:
+        comm = edge_tts.Communicate(text, voice, rate=rate)
+        buf = bytearray()
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                buf.extend(chunk["data"])
+        return bytes(buf)
+
+    audio = await asyncio.wait_for(_run(), timeout=timeout)
+    if len(audio) < 100:
+        raise VoiceServiceError("Edge-TTS returned empty audio")
+    return audio
+
+
 async def synthesize_speech_edge_tts(
     clean_text: str,
     voice: str = DEFAULT_EDGE_TTS_VOICE,
     rate: Optional[str] = None,
-    timeout: float = 6.0,
+    timeout: float = EDGE_ATTEMPT_TIMEOUT_S,
 ) -> Tuple[bytes, int]:
-    """
-    Synthesize speech using Microsoft Edge TTS (en-IN-NeerjaNeural, en-IN-PrabhatNeural, etc.).
-    Natural Indian accent, zero quota issues, in-memory audio/mpeg bytes.
-    Strict timeout protects against cloud network lag.
-    """
+    """Edge-TTS with ONE immediate retry fresh websocket, same (Indian) voice."""
     t0 = time.monotonic()
+    eff_rate = rate or "+0%"
+    last_exc: Optional[BaseException] = None
+    for attempt in (1, 2):
+        try:
+            audio = await _edge_attempt(clean_text, voice, eff_rate, timeout)
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            logger.info("Edge-TTS ok: %d bytes (%dms, voice=%s, rate=%s, attempt=%d)",
+                        len(audio), latency_ms, voice, eff_rate, attempt)
+            return audio, latency_ms
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            logger.warning("Edge-TTS attempt %d/2 failed (voice=%s, chars=%d): %s: %s",
+                           attempt, voice, len(clean_text), type(exc).__name__, exc)
+            if attempt == 1:
+                await asyncio.sleep(0.15)
 
-    async def _run() -> bytes:
-        r = rate or "+0%"
-        comm = edge_tts.Communicate(clean_text, voice, rate=r)
-        buf = io.BytesIO()
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                buf.write(chunk["data"])
-        return buf.getvalue()
-
-    try:
-        audio_bytes = await asyncio.wait_for(_run(), timeout=timeout)
-        if len(audio_bytes) < 100:
-            raise VoiceServiceError("Edge-TTS returned empty audio")
-        latency_ms = int((time.monotonic() - t0) * 1000)
-        logger.info("Edge-TTS ok: %d bytes (%dms, voice: %s, rate: %s)", len(audio_bytes), latency_ms, voice, rate or "+0%")
-        return audio_bytes, latency_ms
-    except Exception as exc:
-        logger.warning("Edge-TTS error (%s): %s", voice, exc)
-        if voice != DEFAULT_EDGE_TTS_VOICE:
-            try:
-                comm_fb = edge_tts.Communicate(clean_text, DEFAULT_EDGE_TTS_VOICE, rate=rate or "+0%")
-                buf_fb = io.BytesIO()
-                async for chunk in comm_fb.stream():
-                    if chunk["type"] == "audio":
-                        buf_fb.write(chunk["data"])
-                fb_bytes = buf_fb.getvalue()
-                if len(fb_bytes) >= 100:
-                    lat_fb = int((time.monotonic() - t0) * 1000)
-                    logger.info("Edge-TTS fallback ok: %d bytes (%dms, voice: %s)", len(fb_bytes), lat_fb, DEFAULT_EDGE_TTS_VOICE)
-                    return fb_bytes, lat_fb
-            except Exception:
-                pass
-        raise VoiceServiceError(f"Edge-TTS failed: {exc}") from exc
+    if voice != DEFAULT_EDGE_TTS_VOICE:  # preserved: custom voice -> locked default voice
+        try:
+            audio = await _edge_attempt(clean_text, DEFAULT_EDGE_TTS_VOICE, eff_rate, timeout)
+            return audio, int((time.monotonic() - t0) * 1000)
+        except Exception:  # noqa: BLE001
+            pass
+    raise VoiceServiceError(f"Edge-TTS failed: {type(last_exc).__name__}: {last_exc}") from last_exc
 
 
 async def synthesize_speech_elevenlabs(
@@ -377,9 +400,9 @@ async def synthesize_speech(
 
     now = time.monotonic()
 
-    # Determine Edge-TTS voice (supports en-IN-NeerjaNeural, en-IN-PrabhatNeural, etc.)
-    target_voice = voice_id if (voice_id and ("Neural" in voice_id or "-" in voice_id)) else DEFAULT_EDGE_TTS_VOICE
-    eff_rate = rate or "+0%"
+    # Determine Edge-TTS voice (supports hi-IN-SwaraNeural, hi-IN-MadhurNeural, etc.)
+    target_voice = _resolve_edge_voice(voice_id)
+    eff_rate = rate or DEFAULT_EDGE_TTS_RATE
     cache_key = f"{target_voice}:{eff_rate}:{clean_text}"
 
     # In-memory audio cache check (0ms delivery)
@@ -390,12 +413,13 @@ async def synthesize_speech(
     def _eleven_ok() -> bool:
         return bool(settings.ELEVENLABS_API_KEY) and time.monotonic() >= _elevenlabs_cooldown_until
 
-    has_fallback = _eleven_ok() or bool(settings.DEEPGRAM_API_KEY)
+    strict = STRICT_INDIAN_VOICE
+    has_fallback = (not strict) and (_eleven_ok() or bool(settings.DEEPGRAM_API_KEY))
 
     # 1. Primary: Edge-TTS (skipped while cooling down, unless it is the only option left)
     if time.monotonic() >= _edge_cooldown_until or not has_fallback:
         try:
-            audio, lat = await synthesize_speech_edge_tts(clean_text, voice=target_voice, rate=rate)
+            audio, lat = await synthesize_speech_edge_tts(clean_text, voice=target_voice, rate=eff_rate)
             _edge_cooldown_until = 0.0
             if len(_TTS_CACHE) >= _MAX_TTS_CACHE_ENTRIES:
                 oldest_key = min(_TTS_CACHE, key=lambda k: _TTS_CACHE[k][1])
@@ -406,6 +430,12 @@ async def synthesize_speech(
             if has_fallback:
                 _edge_cooldown_until = time.monotonic() + EDGE_COOLDOWN_SECONDS
             logger.warning("Primary Edge-TTS failed (%s). Cooldown %.0fs; trying fallbacks...", exc, EDGE_COOLDOWN_SECONDS)
+
+    if strict:
+        raise VoiceServiceError(
+            "Edge-TTS unavailable; strict Indian-voice mode blocks English-accent fallbacks "
+            "(client falls back to the browser hi-IN voice)"
+        )
 
     # 2. Secondary: ElevenLabs (30-min cooldown on failure)
     if _eleven_ok():

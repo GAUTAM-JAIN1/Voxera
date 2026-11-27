@@ -75,6 +75,9 @@ export interface WorkspaceAgent {
   createdAt: string;
   testCases?: TestCaseResult[];
   isDemo?: boolean;
+  userId?: string | null;
+  owner_id?: string | null;
+  claimed?: boolean;
 }
 
 export interface AutoPatchEvent {
@@ -129,6 +132,7 @@ export interface VoxeraStoreState {
   closeWorkspace: () => void;
   workspaceAgents: WorkspaceAgent[];
   saveAgentToWorkspace: (agent: WorkspaceAgent) => Promise<void>;
+  addOrUpdateWorkspaceAgent: (agent: WorkspaceAgent) => void;
   deleteWorkspaceAgent: (id: string) => Promise<void>;
 
   // Active Live Voice Session
@@ -212,6 +216,9 @@ export function mapBackendAgentToWorkspace(
     prompt: ("system_prompt" in a ? a.system_prompt : "") || "",
     createdAt: a.created_at,
     isDemo: a.is_demo,
+    userId: a.user_id,
+    owner_id: a.user_id,
+    claimed: a.claimed || !!a.user_id,
     testCases:
       "test_cases" in a && a.test_cases
         ? a.test_cases.map(mapBackendCaseToFrontend)
@@ -773,6 +780,14 @@ export const useVoxeraStore = create<VoxeraStoreState>((set, get) => ({
     }
   },
 
+  addOrUpdateWorkspaceAgent: (agent: WorkspaceAgent) => {
+    set((s) => ({
+      workspaceAgents: [agent, ...s.workspaceAgents.filter((x) => x.id !== agent.id)],
+      latestAgent: s.latestAgent?.id === agent.id ? agent : s.latestAgent,
+      activeLiveAgent: s.activeLiveAgent?.id === agent.id ? agent : s.activeLiveAgent,
+    }));
+  },
+
   deleteWorkspaceAgent: async (id) => {
     try {
       await deleteAgent(id);
@@ -944,17 +959,31 @@ export const useVoxeraStore = create<VoxeraStoreState>((set, get) => ({
           } else if (event.type === "all_verified") {
             const mappedAgent = mapBackendAgentToWorkspace(event.agent);
             const mappedCases = (event.test_cases || []).map(mapBackendCaseToFrontend);
-            set({
+            const user = get().currentUser;
+            if (user && !mappedAgent.userId) {
+              mappedAgent.userId = user.id;
+              mappedAgent.owner_id = user.id;
+              mappedAgent.claimed = true;
+            }
+            set((s) => ({
               isBuilding: false,
               buildProgress: 100,
               currentBuildStep: 4,
               allVerified: true,
               latestAgent: mappedAgent,
+              workspaceAgents: [mappedAgent, ...s.workspaceAgents.filter((x) => x.id !== mappedAgent.id)],
               testCases: mappedCases,
               selectedCaseId: mappedCases[0]?.id || "TC-01",
               stage: "verified",
               buildAbortController: null,
-            });
+            }));
+            if (user) {
+              void fetchWorkspaceAgents().then((agents) => {
+                if (agents && agents.length) {
+                  set({ workspaceAgents: agents.map(mapBackendAgentToWorkspace) });
+                }
+              }).catch(() => {});
+            }
           } else if (event.type === "error") {
             toast.error(event.message || "Build failed unexpectedly.");
             set({ isBuilding: false, stage: "landing", buildAbortController: null });

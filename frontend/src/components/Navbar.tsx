@@ -107,7 +107,7 @@ export const Navbar: React.FC = () => {
             </button>
 
             <div className="flex items-center gap-2 sm:gap-3">
-              {/* User | Developer */}
+              {/* User | Developer Mode Toggle */}
               <div
                 role="radiogroup"
                 aria-label="Interface mode"
@@ -138,15 +138,16 @@ export const Navbar: React.FC = () => {
                       role="radio"
                       aria-checked={active}
                       onClick={() => setMode(m.id)}
-                      className={`hover-glow relative z-10 rounded-full px-3 py-1.5 text-[11px] font-medium tracking-wide outline-none transition-colors duration-300 sm:px-4 ${
-                        active
+                      style={{
+                        color: active
                           ? theme === "light"
-                            ? "text-white"
-                            : "text-[#060608]"
+                            ? "#ffffff"
+                            : "#060608"
                           : theme === "light"
-                          ? "text-slate-600 hover:text-slate-900"
-                          : "text-zinc-400 hover:text-zinc-100"
-                      }`}
+                          ? "#475569"
+                          : "#a1a1aa",
+                      }}
+                      className="hover-glow relative z-10 rounded-full px-3 py-1.5 text-[11px] font-semibold tracking-wide outline-none transition-colors duration-300 sm:px-4"
                     >
                       {m.label}
                     </button>

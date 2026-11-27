@@ -640,7 +640,6 @@ export const PromptCommandDeck: React.FC = () => {
 
       {/* Quick-fill chips */}
       <div ref={chipsReveal.ref} style={chipsReveal.style} className="mt-5 flex flex-wrap items-center justify-start gap-2 sm:gap-2.5">
-        <span className="telemetry mr-1">QUICK-FILL //</span>
         {QUICK_FILLS.map((q) => (
           <button
             key={q.label}

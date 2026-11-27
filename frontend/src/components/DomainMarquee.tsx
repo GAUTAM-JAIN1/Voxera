@@ -39,30 +39,7 @@ const Row: React.FC<{ hidden?: boolean }> = ({ hidden }) => (
 );
 
 export const DomainMarquee: React.FC = () => {
-  const reveal = useReveal<HTMLDivElement>({ delay: 100, y: 28 });
-
-  return (
-    <div ref={reveal.ref} style={reveal.style} className="mt-12">
-      <div className="mb-4 flex items-center justify-center gap-3">
-        <span aria-hidden="true" className="h-px w-10 bg-gradient-to-r from-transparent to-[#C8CCD4]/50" />
-        <span className="telemetry">ONE ENGINE // ANY BUSINESS</span>
-        <span aria-hidden="true" className="h-px w-10 bg-gradient-to-l from-transparent to-[#C8CCD4]/50" />
-      </div>
-
-      <div
-        className="vx-marquee overflow-hidden py-2"
-        style={{
-          WebkitMaskImage: "linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent)",
-          maskImage: "linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent)",
-        }}
-      >
-        <div className="vx-marquee-track">
-          <Row />
-          <Row hidden />
-        </div>
-      </div>
-    </div>
-  );
+  return null;
 };
 
 export default DomainMarquee;

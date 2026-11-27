@@ -71,8 +71,8 @@ const SAMPLE_TURNS: SampleTurn[] = [
   },
 ];
 
-const DEMO_VOICE_AGENT = "en-IN-NeerjaNeural";   // Crisp, natural Indian female (Aanya)
-const DEMO_VOICE_USER = "en-IN-PrabhatNeural";   // Natural Indian male (Customer Rohan)
+const DEMO_VOICE_AGENT = "hi-IN-SwaraNeural";    // Warm, natural bilingual Indian female (Aanya)
+const DEMO_VOICE_USER = "hi-IN-MadhurNeural";    // Natural bilingual Indian male (Customer Rohan)
 const DEMO_RATE_AGENT = "+12%";                  // Crisp natural phone conversation tempo
 const DEMO_RATE_USER = "+10%";                   // Natural phone conversation tempo
 

@@ -129,16 +129,8 @@ export const WorkspaceDrawer: React.FC = () => {
             </div>
           </div>
 
-          {/* Section: My Verified Agents */}
-          <div className="mt-6 flex items-center justify-between">
-            <span className="telemetry text-zinc-400">
-              MY VERIFIED AGENTS // 0{workspaceAgents.length}
-            </span>
-            <span className="telemetry text-emerald-400">12/12 HARD PASS</span>
-          </div>
-
           {/* Agents List */}
-          <div className="mt-4 space-y-3.5">
+          <div className="mt-6 space-y-3.5">
             {workspaceAgents.length === 0 ? (
               <div className="glass-recessed rounded-2xl p-6 text-center border border-white/[0.06] mt-6">
                 <Shield className="mx-auto h-8 w-8 text-zinc-600 mb-2" />
@@ -238,14 +230,6 @@ export const WorkspaceDrawer: React.FC = () => {
                 </div>
               ))
             )}
-          </div>
-        </div>
-
-        {/* Bottom Drawer Footer */}
-        <div className="border-t border-white/[0.08] pt-4 mt-6">
-          <div className="flex items-center justify-between text-[10px] text-zinc-500" style={MONO}>
-            <span>VOXERA DETERMINISTIC RUNTIME</span>
-            <span>SECURE VAULT</span>
           </div>
         </div>
       </div>

@@ -509,7 +509,17 @@ def _suggest_update(added: List[Dict[str, Any]], issues: List[Dict[str, Any]], d
         i = issues[0]
         st, opts = i["status"], i.get("options") or []
         if st == "AMBIGUOUS" and opts:
-            return f"Aap {' ya '.join(o['name'] for o in opts[:3])} mein se kaunsa chahenge?"
+            opts_desc = []
+            for o in opts[:4]:
+                name = o.get("name", "")
+                if o.get("variants"):
+                    v_str = " / ".join(f"{v['label']} ₹{v['price']}" for v in o["variants"])
+                    opts_desc.append(f"{name} ({v_str})")
+                elif o.get("price") is not None:
+                    opts_desc.append(f"{name} ₹{o['price']}")
+                else:
+                    opts_desc.append(name)
+            return f"Aap {' ya '.join(opts_desc)} mein se kaunsa chahenge?"
         if st == "NEEDS_VARIANT" and opts:
             vs = " ya ".join(f"{v['label']} ₹{v['price']}" for v in opts[0]["variants"])
             return f"{opts[0]['name']} {vs} mein chahiye?"
@@ -543,13 +553,32 @@ def _find_line(draft: SessionDraft, snapshot: AgentCatalogSnapshot, raw: str) ->
         if snap:
             names += [a.lower() for a in snap.aliases]
         score = max(fuzz.WRatio(q, n) for n in names)
-        if score > best:
-            best_idx, best = idx, score
+        set_score = max(fuzz.token_set_ratio(q, n) for n in names)
+        effective_score = max(score, set_score)
+        # Check substring match (e.g. "coke" in "coca cola" or "diet coke")
+        if any(q in n or n in q for n in names) and len(q) >= 3:
+            effective_score = max(effective_score, 85.0)
+        if effective_score > best:
+            best_idx, best = idx, effective_score
     return best_idx if best >= REMOVE_MATCH_MIN_SCORE else None
 
 
 def _tool_update_draft(args: Dict[str, Any], draft: SessionDraft, snapshot: AgentCatalogSnapshot,
                        business_type: str) -> Dict[str, Any]:
+    # Persist customer name and phone if caller volunteered details early in update_draft
+    in_name = args.get("name") or args.get("customer_name")
+    if in_name:
+        clean_n = re.sub(r"\s+", " ", str(in_name)).strip()[:160]
+        if len(clean_n) >= 2 and clean_n.lower() not in {"unknown", "none", "null", "customer", "n/a"}:
+            draft.customer_name = clean_n
+    in_phone = args.get("phone") or args.get("customer_phone") or args.get("phone_optional")
+    if in_phone:
+        clean_p = re.sub(r"\D", "", str(in_phone))
+        if clean_p.startswith("91") and len(clean_p) == 12:
+            clean_p = clean_p[2:]
+        if 7 <= len(clean_p) <= 15:
+            draft.customer_phone = clean_p
+
     add_raw = _as_list(args.get("add_items"))
     remove_raw = _as_list(args.get("remove_items"))
     done_adding = _coerce_bool(args.get("done_adding"))
@@ -818,6 +847,8 @@ async def execute_tool(
     parse_error: bool = False,
 ) -> ToolExecution:
     allowed = tool_names_for_state(draft.state, business_type)
+    if name == "set_customer_details" and draft.state != FSMState.COMMITTED:
+        allowed = allowed | {"set_customer_details"}
     if name not in allowed:
         return ToolExecution({"ok": False, "error": "tool_not_available_in_state", "tool": name,
                               "state": draft.state, "allowed_tools": sorted(allowed),
@@ -843,8 +874,8 @@ async def execute_tool(
 # ----------------------------------------------------------------------------
 
 _STATE_GUIDE = {
-    FSMState.BROWSING: "The caller is browsing. Answer menu questions from MENU. Call update_draft when they order.",
-    FSMState.COLLECTING_ITEMS: "Collecting items. Use update_draft for every add/remove.",
+    FSMState.BROWSING: "The caller is browsing. Help them select items from the menu first. If they give their name or phone early, call set_customer_details to save it. When they pick items, call update_draft.",
+    FSMState.COLLECTING_ITEMS: "Collecting items. Help the caller finalize items first. If they give their name or phone, call set_customer_details. When all items are decided, ask for missing details.",
     FSMState.COLLECTING_DETAILS: "Items are set. Get the caller's name via set_customer_details.",
     FSMState.AWAITING_CONFIRM: "Read the order back with the verified total and get a clear yes before commit_order.",
     FSMState.COMMITTED: "Order placed. A new item request starts a new order.",
@@ -912,7 +943,9 @@ async def run_fsm_turn(
     reply: Optional[str] = None
 
     for hop in range(max_tool_hops):
-        tools = tools_for_state(draft.state, business_type)
+        tools = list(tools_for_state(draft.state, business_type))
+        if _SET_DETAILS_TOOL not in tools and draft.state != FSMState.COMMITTED:
+            tools.append(_SET_DETAILS_TOOL)
         try:
             res = await llm_router.chat_with_tools(convo, tools, max_tokens=300, temperature=0.3)
         except llm_router.LLMRouterError:

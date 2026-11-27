@@ -6,7 +6,6 @@ import { CarbonBackdrop } from "@/components/CarbonBackdrop";
 import { HeroHeadline } from "@/components/HeroHeadline";
 import HeroDemoStage from "@/components/HeroDemoStage";
 import PromptCommandDeck from "@/components/PromptCommandDeck";
-import { DomainMarquee } from "@/components/DomainMarquee";
 import { LiveBuildPipeline } from "@/components/LiveBuildPipeline";
 import { CombatVerificationView } from "@/components/CombatVerificationView";
 import { AuthModal } from "@/components/AuthModal";
@@ -62,11 +61,6 @@ export default function HomePage() {
               <div className="lg:col-span-7 xl:col-span-7 flex flex-col justify-center w-full">
                 <PromptCommandDeck />
               </div>
-            </div>
-
-            {/* Full-width Domain Marquee beneath the cockpit */}
-            <div className="mt-20 sm:mt-24 lg:mt-28">
-              <DomainMarquee />
             </div>
           </>
         )}

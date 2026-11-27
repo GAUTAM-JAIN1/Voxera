@@ -55,55 +55,114 @@ export function createAnalyserWithSink(ctx: AudioContext): AnalyserNode {
   return analyser;
 }
 
-/** RMS (0..1) of the analyser's current time-domain window. */
+const makeF32 = (n: number) => new Float32Array(n);
+type F32 = ReturnType<typeof makeF32>;
+const rmsBufs = new WeakMap<AnalyserNode, F32>();
+
+/** RMS (0..1) from float samples: no per-frame allocation, no 1/128 quantisation. */
 export function readRms(analyser: AnalyserNode): number {
-  const buf = new Uint8Array(analyser.fftSize);
-  analyser.getByteTimeDomainData(buf);
-  let sum = 0;
-  for (let i = 0; i < buf.length; i++) {
-    const v = (buf[i] - 128) / 128;
-    sum += v * v;
+  let buf = rmsBufs.get(analyser);
+  if (!buf || buf.length !== analyser.fftSize) {
+    buf = makeF32(analyser.fftSize);
+    rmsBufs.set(analyser, buf);
   }
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0;
+  for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
   return Math.sqrt(sum / buf.length);
 }
 
+/** Structured diagnostics: always console.warn, independent of the debug flag. */
+export function turnWarn(stage: string, reason: string, detail: Record<string, unknown> = {}): void {
+  console.warn(`[VoxeraVoice] ${stage}:${reason}`, detail);
+}
+export const errMsg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+export const isTimeoutError = (e: unknown): boolean => /timed out/i.test(errMsg(e));
+
+/** Rolling percentile over the last N samples. A low percentile ignores brief speech bursts. */
+export class RollingFloor {
+  private buf: number[] = [];
+  private cache: number | null = null;
+  private readonly size: number;
+  private readonly pct: number;
+  constructor(size: number, pct: number) {
+    this.size = size;
+    this.pct = pct;
+  }
+  push(v: number): void {
+    this.buf.push(v);
+    if (this.buf.length > this.size) this.buf.shift();
+    this.cache = null;
+  }
+  clear(): void {
+    this.buf = [];
+    this.cache = null;
+  }
+  value(fallback: number, minSamples = 8): number {
+    if (this.buf.length < minSamples) return fallback;
+    if (this.cache === null) {
+      const s = [...this.buf].sort((a, b) => a - b);
+      this.cache = s[Math.min(s.length - 1, Math.floor(s.length * this.pct))];
+    }
+    return this.cache;
+  }
+}
+
 export const VAD = {
-  /** Absolute floors for the adaptive thresholds. */
-  SPEECH_ON_MIN: 0.018,
-  SPEECH_OFF_MIN: 0.011,
-  /** Thresholds = max(floor_min, noiseFloor * mult). */
-  ON_MULT: 3.2,
-  OFF_MULT: 2.0,
-  /** Voiced time required before a recording counts as speech (rejects clicks / coughs). */
-  MIN_SPEECH_MS: 180,
-  /** Pause that ends an utterance. */
-  SILENCE_MS: 800,
-  /** If nobody speaks for this long, recycle the recorder so pre-speech silence never piles up. */
+  SPEECH_ON_MIN: 0.02,
+  SPEECH_OFF_MIN: 0.012,
+  /** thresholds = max(abs_min, rollingFloor * mult) */
+  ON_MULT: 2.4,
+  OFF_MULT: 1.6,
+  FLOOR_MAX: 0.08,
+  /** ~4s of frames at 30fps; 25th percentile = robust "quiet" level */
+  FLOOR_WINDOW_FRAMES: 120,
+  FLOOR_PERCENTILE: 0.25,
+  /** After a recorder starts: learn only (also hides the TTS echo tail). */
+  WARMUP_MS: 250,
+  MIN_SPEECH_MS: 200,
+  SILENCE_MS: 650,
+  /** 2nd exit: level stayed below `on` this long, regardless of `off` (noise can't trap us). */
+  RELAXED_SILENCE_MS: 1500,
   IDLE_RECYCLE_MS: 8000,
-  /** Hard cap for one utterance. */
-  MAX_UTTERANCE_MS: 20000,
-  /** Smallest blob worth sending to STT (a short "haan" is ~2-4 KB of opus). */
+  MAX_UTTERANCE_MS: 15000,
   MIN_BLOB_BYTES: 900,
 } as const;
 
 export type VadAction = "none" | "stop" | "recycle";
 
-/** Adaptive-noise-floor voice activity tracker. Call reset() when a new recorder starts. */
+/** VAD with a rolling ambient floor that is learned in ALL pre-speech frames and between cycles. */
 export class VadTracker {
-  floor = 0.008;
   hasSpoken = false;
   peak = 0;
   speechMs = 0;
   startedAt = 0;
+  private ring = new RollingFloor(VAD.FLOOR_WINDOW_FRAMES, VAD.FLOOR_PERCENTILE);
+  private lockedFloor: number | null = null; // frozen at speech start so speech can't raise thresholds
+  private smooth = 0;
   private silenceStart: number | null = null;
+  private quietStart: number | null = null;
   private lastTs = 0;
 
+  get floor(): number {
+    if (this.lockedFloor !== null) return this.lockedFloor;
+    return Math.min(VAD.FLOOR_MAX, Math.max(0.003, this.ring.value(0.012)));
+  }
   get onThreshold(): number {
     return Math.max(VAD.SPEECH_ON_MIN, this.floor * VAD.ON_MULT);
   }
-
   get offThreshold(): number {
     return Math.max(VAD.SPEECH_OFF_MIN, this.floor * VAD.OFF_MULT);
+  }
+
+  /** Calibrate from a short ambient sample (call once at call start). */
+  seed(samples: number[]): void {
+    this.ring.clear();
+    samples.forEach((s) => this.ring.push(s));
+  }
+  /** Keep the floor fresh between cycles / during STT+LLM (mic open, agent silent). */
+  observe(rms: number): void {
+    this.ring.push(rms);
   }
 
   reset(now: number): void {
@@ -111,45 +170,125 @@ export class VadTracker {
     this.peak = 0;
     this.speechMs = 0;
     this.silenceStart = null;
+    this.quietStart = null;
+    this.lockedFloor = null;
     this.startedAt = now;
     this.lastTs = now;
+    this.smooth = this.floor;
   }
 
   update(rms: number, now: number, ptt = false): VadAction {
     const dt = Math.min(100, Math.max(0, now - this.lastTs));
     this.lastTs = now;
+    this.smooth += (rms - this.smooth) * 0.45;
+    const level = this.smooth;
     if (rms > this.peak) this.peak = rms;
 
-    // Push-to-talk: the key decides, never the silence timer.
     if (ptt) {
       this.hasSpoken = true;
       this.silenceStart = null;
+      this.quietStart = null;
+      return "none";
+    }
+    if (now - this.startedAt < VAD.WARMUP_MS) {
+      this.ring.push(rms);
       return "none";
     }
 
     const on = this.onThreshold;
-    const off = this.offThreshold;
 
-    if (rms > on) {
-      this.speechMs += dt;
-      this.silenceStart = null;
-      if (this.speechMs >= VAD.MIN_SPEECH_MS) this.hasSpoken = true;
-    } else {
-      if (!this.hasSpoken) {
-        // Track the room's noise floor while nobody is talking.
-        this.floor = Math.min(0.03, Math.max(0.002, this.floor + (rms - this.floor) * 0.05));
+    if (!this.hasSpoken) {
+      this.ring.push(rms); // learn EVERY pre-speech frame, even ones above `on` (old code never did)
+      if (level > on) {
+        this.speechMs += dt;
+        if (this.speechMs >= VAD.MIN_SPEECH_MS) {
+          this.lockedFloor = this.floor;
+          this.hasSpoken = true;
+        }
+      } else {
         this.speechMs = Math.max(0, this.speechMs - dt);
-      } else if (rms > off) {
-        this.silenceStart = null;
-      } else if (this.silenceStart === null) {
-        this.silenceStart = now;
-      } else if (now - this.silenceStart >= VAD.SILENCE_MS) {
-        return "stop";
       }
+      if (!this.hasSpoken && now - this.startedAt > VAD.IDLE_RECYCLE_MS) return "recycle";
+      return "none";
     }
 
-    if (this.hasSpoken && now - this.startedAt > VAD.MAX_UTTERANCE_MS) return "stop";
-    if (!this.hasSpoken && now - this.startedAt > VAD.IDLE_RECYCLE_MS) return "recycle";
+    const off = this.offThreshold;
+    if (level > on) {
+      this.silenceStart = null;
+      this.quietStart = null;
+    } else {
+      if (this.quietStart === null) this.quietStart = now;
+      if (level <= off) {
+        if (this.silenceStart === null) this.silenceStart = now;
+      } else {
+        this.silenceStart = null;
+      }
+      if (this.silenceStart !== null && now - this.silenceStart >= VAD.SILENCE_MS) return "stop";
+      if (now - this.quietStart >= VAD.RELAXED_SILENCE_MS) return "stop";
+    }
+    if (now - this.startedAt > VAD.MAX_UTTERANCE_MS) return "stop";
     return "none";
   }
+}
+
+/** Barge-in: the user must be clearly louder than whatever the mic hears of the agent + room. */
+export class BargeInDetector {
+  private echo = new RollingFloor(45, 0.5); // ~1.5s median of mic RMS while the agent talks
+  private startedAt = 0;
+  private lastTs = 0;
+  private loudMs = 0;
+
+  begin(now: number): void {
+    this.echo.clear();
+    this.startedAt = now;
+    this.lastTs = now;
+    this.loudMs = 0;
+  }
+  update(rms: number, now: number): boolean {
+    const dt = Math.min(100, Math.max(0, now - this.lastTs));
+    this.lastTs = now;
+    const base = this.echo.value(0.02);
+    this.echo.push(rms);
+    if (now - this.startedAt < 600) return false; // grace: learn echo + fan only
+    const trigger = Math.max(0.05, base * 3);
+    this.loudMs = rms > trigger ? this.loudMs + dt : Math.max(0, this.loudMs - dt * 1.5);
+    return this.loudMs >= 260;
+  }
+}
+
+/** Indian-accent browser fallback (only used if cloud TTS fails). Resolves false if unusable. */
+export function pickIndianVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  const hi = voices.filter((v) => /^hi[-_]IN/i.test(v.lang));
+  for (const p of ["Swara", "Neerja", "Heera", "Kalpana", "Lekha", "Google"]) {
+    const m = hi.find((v) => v.name.includes(p));
+    if (m) return m;
+  }
+  return hi[0] ?? voices.find((v) => /^en[-_]IN/i.test(v.lang)) ?? null;
+}
+
+export function speakWithBrowserIndianVoice(text: string, rate = 1.05): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return resolve(false);
+    const synth = window.speechSynthesis;
+    let guard = 0;
+    const done = (ok: boolean) => {
+      window.clearTimeout(guard);
+      resolve(ok);
+    };
+    const u = new SpeechSynthesisUtterance(text);
+    const voice = pickIndianVoice();
+    u.lang = voice?.lang || "hi-IN"; // never fall back to the browser's default (US) voice
+    if (voice) u.voice = voice;
+    u.rate = rate;
+    u.onend = () => done(true);
+    u.onerror = () => done(false);
+    guard = window.setTimeout(() => {
+      synth.cancel();
+      done(false);
+    }, 12000);
+    synth.cancel();
+    synth.speak(u);
+  });
 }

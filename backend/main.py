@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import delete, select, text, update
@@ -56,6 +56,7 @@ from backend.services.catalog_build_hook import extract_and_persist_catalog
 from backend.services.catalog_cache import AgentCatalogSnapshot, get_agent_snapshot
 from backend.services.catalog_cache import invalidate_agent as invalidate_catalog_cache
 from backend.services.catalog_parser import MAX_UPLOAD_BYTES, CatalogParseError, parse_catalog_file
+from backend.services.deepgram_stream import proxy_stt_socket
 from backend.services.combat_graph import (
     agent_payload,
     format_sse,
@@ -467,7 +468,28 @@ def _clean_voice_reply(text: str) -> str:
     t = re.sub(r"`.*?`", "", t)
     # Remove emojis
     t = re.sub(r"[^\w\s.,!?'\-/₹\u0900-\u097F]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+", " ", t).strip()
+
+    # Deduplicate consecutive/stuttered sentences (e.g. "Kripya batayein... Batayiye...")
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", t) if s.strip()]
+    if len(sentences) > 1:
+        unique_sents: List[str] = []
+        for s in sentences:
+            s_norm = re.sub(r"[^\w\s]", "", s.lower()).strip()
+            words = set(s_norm.split())
+            is_dup = False
+            for prev in unique_sents:
+                prev_norm = re.sub(r"[^\w\s]", "", prev.lower()).strip()
+                prev_words = set(prev_norm.split())
+                if words and prev_words:
+                    overlap = len(words & prev_words) / min(len(words), len(prev_words))
+                    if overlap >= 0.75 and len(words) >= 3:
+                        is_dup = True
+                        break
+            if not is_dup:
+                unique_sents.append(s)
+        t = " ".join(unique_sents)
+    return t
 
 
 def _auth_response(user: User) -> AuthResponse:
@@ -765,8 +787,13 @@ PHONE_CALL_DIRECTIVE = (
     "You are on an active live voice phone call. Speak in 1 to 2 short, natural conversational sentences ONLY "
     "(strictly under 25 words). NEVER dump full menus, raw price lists, tables, markdown (**bold**, bullet points, # headers), "
     "or emojis.\n"
+    "- ORDER-FIRST FLOW: Always assist the customer with their item and food choices FIRST. Do NOT demand customer name or 10-digit phone number on Turn 1 while the caller is still deciding what to order. Name and phone are collected only after items are selected or when volunteered by the customer.\n"
+    "- AMBIGUOUS ITEMS: If an item mention is ambiguous (e.g., 'biryani' matching both Chicken Biryani and Mutton Biryani), you MUST mention ALL matching catalog options with their variants/prices so the customer can choose.\n"
+    "- MULTI-ACTION TURNS: When the customer asks for multiple cart changes in one turn (e.g. 'Chicken ki jagah Mutton kar do aur Coke hata dena'), you MUST execute ALL changes (add Mutton, remove Chicken and Coke) in your tool call in that turn.\n"
     "- ORDER MODIFICATIONS: If the caller replaces, changes, or removes an item (e.g. 'iski jagah X', 'change to X', 'remove Y'), "
     "IMMEDIATELY remove the old item, confirm the new replacement item with its price, and do NOT mention the old replaced item as active.\n"
+    "- GREETING & DETAILS: Greet only on Turn 1. NEVER repeat 'Namaste <Name>' on every single turn. NEVER read back the customer's 10-digit phone number repeatedly on every turn — only verify it once during final order confirmation.\n"
+    "- NATURAL COMPLETE HINGLISH: Speak in warm, complete natural sentences. NEVER speak choppy telegraphic fragments like 'Order details confirm.', 'Delivery 35 45 minutes.', or 'Cash UPI.'. Say 'Aapka order confirm ho gaya hai', 'Delivery lagbhag 35 se 45 minute mein ho jayegi', and 'Aap payment Cash ya UPI se kar sakte hain'.\n"
     "- RELEVANCE: Always address the caller's immediate request directly. Do not offer unrequested services (like table reservations) "
     "when the caller is simply adjusting food items.\n"
     "- LANGUAGE: Reply in natural Romanized Hinglish (Latin alphabet only, NO Devanagari script) unless caller explicitly speaks English."
@@ -969,16 +996,34 @@ async def voice_turn(
 # Voice I/O: STT (Groq Whisper / Deepgram) & TTS (Edge-TTS / ElevenLabs / Deepgram)
 # ----------------------------------------------------------------------------
 
+@app.websocket("/ws/voice/stt")
+async def voice_stt_ws(ws: WebSocket) -> None:
+    """Live Deepgram STT proxy. Closes 4403 DEEPGRAM_NOT_CONFIGURED if no key; client falls back to /api/voice/stt."""
+    await proxy_stt_socket(ws)
+
+
 @app.post("/api/voice/stt", response_model=STTResponse)
 async def voice_stt(file: UploadFile = File(...)) -> STTResponse:
     """Accepts uploaded audio bytes, transcribes via Groq Whisper large-v3-turbo / Deepgram."""
     content = await file.read()
     if not content or len(content) < 800:
         return STTResponse(transcript="", confidence=0.0, stt_latency_ms=0)
+    t_req = time.monotonic()
     try:
         transcript, confidence, latency_ms = await transcribe_audio(
             content, file.content_type or "audio/webm"
         )
+        logger.info(
+            "STT: %d bytes %s -> %r conf=%.2f groq/dg=%dms total=%dms",
+            len(content),
+            file.content_type,
+            transcript[:60],
+            confidence,
+            latency_ms,
+            int((time.monotonic() - t_req) * 1000),
+        )
+        if not transcript:
+            logger.info("STT empty (bytes=%d): silence/hallucination filter or noise-only audio", len(content))
         return STTResponse(
             transcript=transcript,
             confidence=confidence,
