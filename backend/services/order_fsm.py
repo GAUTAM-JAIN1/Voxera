@@ -303,11 +303,13 @@ _COMMIT_TOOL = _tool(
 )
 _CHECK_ORDER_STATUS_TOOL = _tool(
     "check_order_status",
-    "Look up an existing order or appointment status from orders_bookings by order code (e.g. VX-4092) or customer phone/name.",
+    "Look up an existing order or appointment status from orders_bookings. SECURITY: NEVER call with name alone or a partial phone. "
+    "You MUST verify caller identity with at least TWO matching details: (order_code + 10-digit customer_phone), "
+    "(order_code + customer_name), or (10-digit customer_phone + customer_name).",
     {
         "order_code": {"type": "string", "description": "public order code like VX-4092"},
-        "customer_phone": {"type": "string", "description": "10-digit customer phone number"},
-        "customer_name": {"type": "string", "description": "customer name if code/phone not given"},
+        "customer_phone": {"type": "string", "description": "full 10-digit customer phone number"},
+        "customer_name": {"type": "string", "description": "customer full/first name for identity verification"},
     },
 )
 
@@ -1355,6 +1357,12 @@ async def _tool_check_order_status(
             "suggested_reply": "Maaf kijiye, order status abhi check nahi ho paya. Thodi der baad try karein.",
         })
     orders = res.get("orders") or []
+    if res.get("verification_required"):
+        return ToolExecution({
+            "ok": True, "tool": "check_order_status", "found": False, "verification_required": True, "orders": [],
+            "state": draft.state,
+            "suggested_reply": "Order verify karne ke liye apna order code ya poora 10-digit mobile number aur naam dono bata dijiye?",
+        })
     if not orders:
         return ToolExecution({
             "ok": True, "tool": "check_order_status", "found": False, "orders": [],

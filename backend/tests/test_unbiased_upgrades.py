@@ -169,8 +169,19 @@ def test_unified_rag_and_fsm_shared_path_small_and_large_catalogs(catalog_size: 
 
     assert "[MENU]" in prompt
     assert target_name in prompt
-    assert "[POLICIES & FAQ]" in prompt
-    assert "No discounts allowed." in prompt
+    # Unrelated policy ("No discounts allowed.") must NOT be injected on a pure item query
+    assert "[POLICIES & FAQ]" not in prompt
+
+    # When the caller asks about a discount, the relevant policy IS retrieved and injected
+    prompt_with_policy = build_fsm_system_prompt(
+        "You are a restaurant assistant.",
+        snapshot,
+        draft,
+        "order",
+        user_message=f"{target_name} chahiye, discount milega kya?",
+    )
+    assert "[POLICIES & FAQ]" in prompt_with_policy
+    assert "No discounts allowed." in prompt_with_policy
 
     # Verify large catalog does NOT dump all 80 items into the prompt (capped at top_items=12)
     menu_section = prompt.split("[MENU]\n")[1].split("\n\n")[0]
@@ -291,6 +302,19 @@ def test_faq_and_policy_rag_retrieval():
         rag_refund = await knowledge_rag.retrieve_relevant_knowledge("agent-rag-test", "refund policy kya hai?")
         assert any("Refunds" in c.content for c in rag_refund.policies)
 
+        # Unrelated query must return NO irrelevant policies or items (minimum relevance threshold)
+        unrelated = await knowledge_rag.retrieve_relevant_knowledge(
+            "agent-rag-test", "mars rocket launch quantum physics forecast", top_items=5, top_policies=4
+        )
+        assert unrelated.policies == [], f"Unrelated query returned irrelevant policies: {unrelated.policies}"
+        assert unrelated.items == [], f"Unrelated query returned irrelevant items: {unrelated.items}"
+
+        # Paraphrase recall: "paise wapas milenge kya" -> refund policy via synonym expansion
+        paraphrase = await knowledge_rag.retrieve_relevant_knowledge(
+            "agent-rag-test", "paise wapas milenge kya", top_items=5, top_policies=2
+        )
+        assert any("Refunds" in p.content for p in paraphrase.policies)
+
     asyncio.run(_go())
 
 
@@ -335,33 +359,52 @@ def test_check_order_status_tool_and_sql_lookup():
         draft = SessionDraft(agent_id="agent-a", session_id="s-lookup")
 
         with patch.object(main_mod, "async_session_factory", SessionLocal):
-            # 1) Lookup by order_code
-            r1 = await main_mod._lookup_order_status("agent-a", "vx-4092", None, None)
+            # 1) Single-factor lookups must be REJECTED (require 2-factor verification)
+            r_code_only = await main_mod._lookup_order_status("agent-a", "vx-4092", None, None)
+            assert r_code_only["orders"] == [] and r_code_only.get("verification_required") is True
+
+            r_name_only = await main_mod._lookup_order_status("agent-a", None, None, "rohan")
+            assert r_name_only["orders"] == [] and r_name_only.get("verification_required") is True
+
+            r_partial_phone = await main_mod._lookup_order_status("agent-a", "vx-4092", "543210", None)
+            assert r_partial_phone["orders"] == [] and r_partial_phone.get("verification_required") is True
+
+            # 2) Two-factor verified lookups MUST succeed
+            r1 = await main_mod._lookup_order_status("agent-a", "vx-4092", "+91 98765-43210", None)
             assert len(r1["orders"]) == 1
             assert r1["orders"][0]["public_code"] == "VX-4092"
 
-            # 2) Lookup by phone with +91 prefix
-            r2 = await main_mod._lookup_order_status("agent-a", None, "+91 98765-43210", None)
+            r2 = await main_mod._lookup_order_status("agent-a", None, "+91 98765-43210", "rohan")
             assert len(r2["orders"]) == 1
 
-            # 3) Lookup by name (case-insensitive)
-            r3 = await main_mod._lookup_order_status("agent-a", None, None, "rohan")
+            r3 = await main_mod._lookup_order_status("agent-a", "vx-4092", None, "Rohan Sharma")
             assert len(r3["orders"]) == 1
 
-            # 4) Cross-agent isolation: agent-a cannot see agent-b's order
-            r4 = await main_mod._lookup_order_status("agent-a", "VX-9999", None, None)
+            # 3) Mismatched second factor must NOT expose another customer's order
+            r_mismatch = await main_mod._lookup_order_status("agent-a", "vx-4092", None, "Other User")
+            assert r_mismatch["orders"] == []
+
+            # 4) Cross-agent isolation: agent-a cannot see agent-b's order even with 2 factors
+            r4 = await main_mod._lookup_order_status("agent-a", "VX-9999", "9999999999", "Other User")
             assert r4["orders"] == []
 
             # 5) Edge case: non-digit phone string like "abc" must NOT match all rows!
-            r5 = await main_mod._lookup_order_status("agent-a", None, "abc", None)
-            assert r5["orders"] == [], "Non-digit phone string matched rows due to empty contains('')"
+            r5 = await main_mod._lookup_order_status("agent-a", None, "abc", "rohan")
+            assert r5["orders"] == [] and r5.get("verification_required") is True
 
             # 6) FSM tool execution via execute_tool
             async def status_fn(code, phone, name):
                 return await main_mod._lookup_order_status("agent-a", code, phone, name)
 
+            tool_unverified = await execute_tool(
+                "check_order_status", {"customer_name": "rohan"},
+                draft, snapshot, "order", status_fn=status_fn,
+            )
+            assert tool_unverified.payload["found"] is False
+            assert tool_unverified.payload.get("verification_required") is True
+
             tool_res = await execute_tool(
-                "check_order_status", {"order_code": "VX-4092"},
+                "check_order_status", {"order_code": "VX-4092", "customer_phone": "9876543210"},
                 draft, snapshot, "order", status_fn=status_fn,
             )
             assert tool_res.payload["ok"] is True

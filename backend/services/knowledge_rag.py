@@ -31,6 +31,22 @@ EMBED_DIM = 128
 CACHE_TTL_SECONDS = 300.0
 CHUNK_SIZE_CHARS = 520
 CHUNK_OVERLAP_CHARS = 80
+MIN_ITEM_SCORE = 0.14
+MIN_POLICY_SCORE = 0.18
+
+_PARAPHRASE_SYNONYMS: Dict[str, tuple[str, ...]] = {
+    "cancel": ("cancellation", "abort", "radd", "stop"),
+    "refund": ("money", "wapas", "return", "paise"),
+    "parking": ("park", "gaadi", "vehicle", "car", "bike"),
+    "timing": ("hours", "open", "close", "kab", "time"),
+    "delivery": ("deliver", "parcel", "shipping", "bhejna", "home"),
+    "price": ("rate", "cost", "fee", "charges", "kitna"),
+    "discount": ("offer", "chhoot", "concession", "free"),
+    "appointment": ("booking", "slot", "schedule", "book"),
+}
+_SYNONYM_INDEX: Dict[str, str] = {
+    syn: canon for canon, syns in _PARAPHRASE_SYNONYMS.items() for syn in (canon, *syns)
+}
 
 _PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _WS_RE = re.compile(r"\s+")
@@ -79,7 +95,11 @@ def tokenize(raw: str) -> List[str]:
     out: List[str] = []
     for tok in norm.split(" "):
         if len(tok) > 1:
-            out.append(tok[:-1] if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss") else tok)
+            base = tok[:-1] if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss") else tok
+            out.append(base)
+            canon = _SYNONYM_INDEX.get(base)
+            if canon and canon != base:
+                out.append(canon)
     return out
 
 
@@ -320,16 +340,29 @@ def _bm25_scores(query_tokens: List[str], docs: List[IndexedChunk], k1: float = 
     return scores
 
 
-def _rank_chunks(query: str, chunks: List[IndexedChunk], top_k: int) -> List[IndexedChunk]:
-    if not chunks or top_k <= 0:
+def _rank_chunks(
+    query: str,
+    chunks: List[IndexedChunk],
+    top_k: int,
+    *,
+    min_score: float = MIN_POLICY_SCORE,
+) -> List[IndexedChunk]:
+    if not chunks or top_k <= 0 or not (query or "").strip():
         return []
     q_tokens = tokenize(query)
+    if not q_tokens:
+        return []
     q_vec = embed_text(query)
     bm25 = _bm25_scores(q_tokens, chunks)
     scored: List[tuple[float, int, IndexedChunk]] = []
     for idx, ch in enumerate(chunks):
         cos = cosine_similarity(q_vec, ch.embedding)
         hybrid = 0.55 * bm25[idx] + 0.45 * cos
+        # Filter out zero/noise matches so unrelated queries never inject irrelevant policies or FAQs
+        if hybrid < min_score:
+            continue
+        if bm25[idx] <= 0.0 and cos < 0.25:
+            continue
         scored.append((hybrid, idx, ch))
     scored.sort(key=lambda t: (t[0], -t[1]), reverse=True)
     return [ch for _sc, _idx, ch in scored[:top_k]]
@@ -397,8 +430,8 @@ def retrieve_from_chunks(
     item_chunks = [c for c in chunks if c.source_type == "catalog_item"]
     policy_chunks = [c for c in chunks if c.source_type != "catalog_item"]
     return RetrievedKnowledge(
-        items=_rank_chunks(query, item_chunks, top_items),
-        policies=_rank_chunks(query, policy_chunks, top_policies),
+        items=_rank_chunks(query, item_chunks, top_items, min_score=MIN_ITEM_SCORE),
+        policies=_rank_chunks(query, policy_chunks, top_policies, min_score=MIN_POLICY_SCORE),
         total_indexed=len(chunks),
     )
 

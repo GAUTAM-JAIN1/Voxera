@@ -80,6 +80,7 @@ from backend.services.order_fsm import (
     draft_summary_dict,
     finalize_turn,
     get_draft_store,
+    normalize_phone_digits,
     run_fsm_turn,
 )
 from backend.services.output_guard import validate_spoken_reply
@@ -963,27 +964,53 @@ async def _lookup_order_status(
     customer_phone: Optional[str],
     customer_name: Optional[str],
 ) -> Dict[str, Any]:
-    """Deterministic SQL lookup on orders_bookings scoped by agent_id."""
+    """Verified SQL lookup on orders_bookings scoped by agent_id.
+
+    Requires at least TWO matching factors to prevent cross-customer data exposure:
+      - (order_code + full 10-digit customer_phone),
+      - (order_code + customer_name), or
+      - (full 10-digit customer_phone + customer_name).
+    Never allows lookup by customer_name alone or by partial (<10 digit) phone number.
+    """
+    code = (order_code or "").strip().upper()
+    digits = normalize_phone_digits(customer_phone) if customer_phone else ""
+    if len(digits) != 10:
+        digits = ""
+    name_clean = re.sub(r"\s+", " ", (customer_name or "").strip()).lower()
+    if len(name_clean) < 2:
+        name_clean = ""
+
+    factors = sum(1 for f in (code, digits, name_clean) if f)
+    has_primary = bool(code or digits)
+    if not has_primary or factors < 2:
+        return {
+            "orders": [],
+            "verification_required": True,
+            "reason": "Require at least two matching details (order_code, full 10-digit phone, and/or name).",
+        }
+
     async with async_session_factory() as sdb:
         stmt = select(OrderBooking).where(OrderBooking.agent_id == agent_id)
-        if order_code:
-            code = order_code.strip().upper()
-            if not code:
-                return {"orders": []}
+        if code:
             stmt = stmt.where(OrderBooking.public_code == code)
-        elif customer_phone:
-            digits = re.sub(r"\D", "", customer_phone)[-10:]
-            if len(digits) < 6:
-                return {"orders": []}
-            stmt = stmt.where(OrderBooking.customer_phone.contains(digits))
-        elif customer_name:
-            name_clean = customer_name.strip()
-            if not name_clean:
-                return {"orders": []}
-            stmt = stmt.where(OrderBooking.customer_name.ilike(f"%{name_clean}%"))
-        else:
-            return {"orders": []}
-        rows = (await sdb.execute(stmt.order_by(OrderBooking.created_at.desc()).limit(3))).scalars().all()
+        if digits:
+            stmt = stmt.where(OrderBooking.customer_phone.endswith(digits))
+        rows = (await sdb.execute(stmt.order_by(OrderBooking.created_at.desc()).limit(10))).scalars().all()
+
+        verified_rows: List[OrderBooking] = []
+        for r in rows:
+            if digits and normalize_phone_digits(r.customer_phone) != digits:
+                continue
+            if name_clean:
+                row_name = re.sub(r"\s+", " ", (r.customer_name or "").strip()).lower()
+                row_tokens = set(row_name.split())
+                query_tokens = set(name_clean.split())
+                if not (name_clean == row_name or (query_tokens and query_tokens.issubset(row_tokens))):
+                    continue
+            verified_rows.append(r)
+            if len(verified_rows) >= 3:
+                break
+
         return {
             "orders": [
                 {
@@ -994,7 +1021,7 @@ async def _lookup_order_status(
                     "customer_name": r.customer_name,
                     "items": list(r.items_json or []),
                 }
-                for r in rows
+                for r in verified_rows
             ]
         }
 
