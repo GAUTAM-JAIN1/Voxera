@@ -43,8 +43,9 @@ def build_deepgram_url(
     language: Optional[str] = None,
     sample_rate: int = 16000,
     keywords: Optional[List[str]] = None,
+    budget_mode: bool = False,
 ) -> str:
-    m = model or os.getenv("DEEPGRAM_MODEL", "nova-3")
+    m = model or ("nova-2" if budget_mode else os.getenv("DEEPGRAM_MODEL", "nova-3"))
     lang = language or os.getenv("DEEPGRAM_LANGUAGE", "multi")
     params: List[tuple[str, str]] = [
         ("model", m),
@@ -86,6 +87,13 @@ async def get_agent_keywords(agent_id: str) -> List[str]:
                 for alias in (item.aliases or []):
                     if alias:
                         terms.append(alias.strip())
+        # Also include top RAG chunk titles (policies/FAQs/docs) for domain boosting
+        from backend.services.knowledge_rag import _RAG_CACHE
+        rag_entry = _RAG_CACHE.get(agent_id)
+        if rag_entry:
+            for ch in rag_entry[0][:25]:
+                if ch.title and not ch.title.startswith("Policy:"):
+                    terms.append(ch.title.strip())
         seen = set()
         deduped = []
         for t in terms:

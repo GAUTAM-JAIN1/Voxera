@@ -51,6 +51,31 @@ class CatalogParseResponse(BaseModel):
     preview: str
     char_count: int
     truncated: bool = False
+    vision_fallback: bool = False
+
+
+class KnowledgeDocIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    filename: str = Field(..., min_length=1, max_length=255)
+    doc_type: Literal["catalog", "policy", "faq", "general"] = "general"
+    content: str = Field(default="")
+
+
+class PersonaConfig(BaseModel):
+    """Owner-configured voice/persona controls. Default mode stays balanced and neutral."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: Literal["default", "custom"] = "default"
+    calmness: float = Field(default=0.5, ge=0.0, le=1.0)
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+    voice_id: str = Field(default="", max_length=120)
+    speaking_rate: str = Field(default="", max_length=32)
+
+
+class PersonaUpdateRequest(BaseModel):
+    persona_config: PersonaConfig
 
 
 # ----------------------------------------------------------------------------
@@ -70,6 +95,12 @@ class BuildStreamRequest(BaseModel):
     catalog_filename: Optional[str] = Field(
         default=None, max_length=255, validation_alias=AliasChoices("catalog_filename", "catalogFilename")
     )
+    knowledge_docs: List[KnowledgeDocIn] = Field(
+        default_factory=list, validation_alias=AliasChoices("knowledge_docs", "knowledgeDocs")
+    )
+    persona_config: Optional[PersonaConfig] = Field(
+        default=None, validation_alias=AliasChoices("persona_config", "personaConfig")
+    )
     tone: Tone = "professional"
     language: Language = "hinglish"
 
@@ -84,7 +115,8 @@ class BuildStreamRequest(BaseModel):
     @field_validator("catalog_text", mode="before")
     @classmethod
     def _cap_catalog(cls, v: Any) -> str:
-        return (v or "")[:12000] if isinstance(v, str) or v is None else str(v)[:12000]
+        # Remove 6k/12k truncation; only apply generous 500k safety ceiling.
+        return (v or "")[:500_000] if isinstance(v, str) or v is None else str(v)[:500_000]
 
 
 # ----------------------------------------------------------------------------
@@ -171,6 +203,7 @@ class AgentOut(BaseModel):
     auto_patched_count: int = 0
     verified_score: str = "0/0"
     catalog_filename: Optional[str] = None
+    persona_config: Optional[Dict[str, Any]] = None
     created_at: datetime
 
 
@@ -227,3 +260,4 @@ class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
     voice_id: Optional[str] = None
     rate: Optional[str] = None
+    agent_id: Optional[str] = None

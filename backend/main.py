@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings
 from backend.database import async_session_factory, close_db, get_db, init_db
-from backend.models import Agent, CallTrace, CombatRun, User
+from backend.models import Agent, CallTrace, CombatRun, OrderBooking, User
 from backend.schemas import (
     AgentDetailOut,
     AgentOut,
@@ -33,6 +33,7 @@ from backend.schemas import (
     CatalogParseResponse,
     CombatRunOut,
     LoginRequest,
+    PersonaUpdateRequest,
     RegisterRequest,
     STTResponse,
     TTSRequest,
@@ -54,10 +55,15 @@ from backend.routers.ops_router import ops_router
 from backend.routers.refine_router import refine_router
 from backend.routers.telegram_router import telegram_router
 from backend.services.catalog_build_hook import extract_and_persist_catalog
-from backend.services import catalog_cache
+from backend.services import catalog_cache, knowledge_rag
 from backend.services.catalog_cache import AgentCatalogSnapshot, get_agent_snapshot
 from backend.services.catalog_cache import invalidate_agent as invalidate_catalog_cache
-from backend.services.catalog_parser import MAX_UPLOAD_BYTES, CatalogParseError, parse_catalog_file
+from backend.services.catalog_parser import (
+    MAX_UPLOAD_BYTES,
+    CatalogParseError,
+    parse_catalog_file,
+    parse_multiple_catalog_files,
+)
 from backend.services.deepgram_stream import proxy_stt_socket
 from backend.services.combat_graph import (
     agent_payload,
@@ -411,6 +417,8 @@ AGENT_CACHE_TTL_SECONDS = 300.0  # 5 min: avoids a DB round-trip on every voice 
 _DEMO_ALIASES = {"", "demo", "demo-bike-01"}  # ids the frontend uses when the backend demo agent isn't loaded yet
 _BG_TASKS: set = set()  # strong refs so fire-and-forget tasks are never garbage-collected mid-flight
 
+catalog_cache.register_meta_invalidator(lambda aid: _AGENT_CACHE.pop(aid, None))
+
 
 @dataclass(frozen=True)
 class _AgentSnapshot:
@@ -421,6 +429,7 @@ class _AgentSnapshot:
     is_demo: bool
     user_id: Optional[str]
     business_type: str = "general"
+    persona_config: Optional[Dict[str, Any]] = None
 
 
 def _snapshot_allows(snap: _AgentSnapshot, user: Optional[Any]) -> bool:
@@ -429,9 +438,12 @@ def _snapshot_allows(snap: _AgentSnapshot, user: Optional[Any]) -> bool:
 
 
 def _cache_agent_row(agent: Agent) -> _AgentSnapshot:
+    spec = agent.compiled_spec if isinstance(agent.compiled_spec, dict) else {}
+    persona = agent.persona_config if getattr(agent, "persona_config", None) else spec.get("persona_config")
     snap = _AgentSnapshot(
         id=agent.id, system_prompt=agent.system_prompt or "", is_demo=bool(agent.is_demo), user_id=agent.user_id,
         business_type=agent.business_type or "general",
+        persona_config=dict(persona) if isinstance(persona, dict) else None,
     )
     if len(_AGENT_CACHE) > 500:
         _AGENT_CACHE.clear()
@@ -591,6 +603,19 @@ async def parse_catalog(file: UploadFile = File(...)) -> CatalogParseResponse:
     return CatalogParseResponse(**result)
 
 
+@app.post("/api/catalog/parse-multi", response_model=List[CatalogParseResponse])
+async def parse_catalog_multi(files: List[UploadFile] = File(...)) -> List[CatalogParseResponse]:
+    loaded: List[Tuple[str, bytes]] = []
+    for f in files:
+        data = await f.read(MAX_UPLOAD_BYTES + 1)
+        loaded.append((f.filename or "upload", data))
+    try:
+        results = await parse_multiple_catalog_files(loaded)
+    except CatalogParseError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    return [CatalogParseResponse(**r) for r in results]
+
+
 # ----------------------------------------------------------------------------
 # Build + combat SSE stream (+ Phase 1B post-compile catalog extraction hook)
 # ----------------------------------------------------------------------------
@@ -674,14 +699,28 @@ async def build_stream(
                             detail="The builder is busy right now. Please retry in a minute.")
     user_id = user.id if user else None  # captured now: the request-scoped DB session closes before streaming ends
 
+    knowledge_docs = [d.model_dump() for d in (payload.knowledge_docs or [])]
+    combined_catalog = (payload.catalog_text or "").strip()
+    if not combined_catalog and knowledge_docs:
+        combined_catalog = "\n\n".join(
+            f"=== {d['filename']} ({d['doc_type']}) ===\n{d['content']}"
+            for d in knowledge_docs if d.get("content")
+        )
+    eff_filename = payload.catalog_filename or (
+        ", ".join(d["filename"] for d in knowledge_docs) if knowledge_docs else None
+    )
+    persona_dict = payload.persona_config.model_dump() if payload.persona_config is not None else None
+
     async def event_stream():
         queue = _SnoopQueue()
         task = asyncio.create_task(_run_build_with_catalog_hook(
             queue,
             user_id,
             raw_requirements=payload.raw_requirements,
-            catalog_text=payload.catalog_text or "",
-            catalog_filename=payload.catalog_filename,
+            catalog_text=combined_catalog,
+            catalog_filename=eff_filename,
+            knowledge_docs=knowledge_docs,
+            persona_config=persona_dict,
             tone=payload.tone,
             language=payload.language,
         ))
@@ -775,6 +814,28 @@ async def claim_agent(
         await db.refresh(agent)
         # A guest-built agent had no owner, so its catalog extraction was skipped: run it now that it has one.
         _spawn_bg(_post_build_catalog_extraction([agent_id], user.id, datetime.now(timezone.utc)))
+    _invalidate_agent_cache(agent_id)
+    run = (await _latest_runs(db, [agent.id])).get(agent.id)
+    return AgentOut.model_validate(agent_payload(agent, run))
+
+
+@app.patch("/api/agents/{agent_id}/persona", response_model=AgentOut)
+async def update_agent_persona(
+    agent_id: str,
+    payload: PersonaUpdateRequest,
+    user: Optional[User] = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgentOut:
+    agent = await _get_accessible_agent(db, agent_id, user)
+    if agent.is_demo:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="The demo agent cannot be edited")
+    pdict = payload.persona_config.model_dump()
+    agent.persona_config = pdict
+    spec = dict(agent.compiled_spec or {})
+    spec["persona_config"] = pdict
+    agent.compiled_spec = spec
+    await db.commit()
+    await db.refresh(agent)
     _invalidate_agent_cache(agent_id)
     run = (await _latest_runs(db, [agent.id])).get(agent.id)
     return AgentOut.model_validate(agent_payload(agent, run))
@@ -896,11 +957,60 @@ async def _commit_with_session(agent: _AgentSnapshot, session_id: str, draft: Se
         return await commit_order_acid(cdb, agent_row, session_id, draft)
 
 
+async def _lookup_order_status(
+    agent_id: str,
+    order_code: Optional[str],
+    customer_phone: Optional[str],
+    customer_name: Optional[str],
+) -> Dict[str, Any]:
+    """Deterministic SQL lookup on orders_bookings scoped by agent_id."""
+    async with async_session_factory() as sdb:
+        stmt = select(OrderBooking).where(OrderBooking.agent_id == agent_id)
+        if order_code:
+            code = order_code.strip().upper()
+            if not code:
+                return {"orders": []}
+            stmt = stmt.where(OrderBooking.public_code == code)
+        elif customer_phone:
+            digits = re.sub(r"\D", "", customer_phone)[-10:]
+            if len(digits) < 6:
+                return {"orders": []}
+            stmt = stmt.where(OrderBooking.customer_phone.contains(digits))
+        elif customer_name:
+            name_clean = customer_name.strip()
+            if not name_clean:
+                return {"orders": []}
+            stmt = stmt.where(OrderBooking.customer_name.ilike(f"%{name_clean}%"))
+        else:
+            return {"orders": []}
+        rows = (await sdb.execute(stmt.order_by(OrderBooking.created_at.desc()).limit(3))).scalars().all()
+        return {
+            "orders": [
+                {
+                    "public_code": r.public_code,
+                    "status": r.status,
+                    "verified_total": str(r.verified_total),
+                    "order_type": r.order_type,
+                    "customer_name": r.customer_name,
+                    "items": list(r.items_json or []),
+                }
+                for r in rows
+            ]
+        }
+
+
 async def _voice_turn_fast(payload: VoiceTurnRequest, background_tasks: BackgroundTasks, agent: _AgentSnapshot,
                            snapshot: AgentCatalogSnapshot, ctx: Any, ctx_key: str,
                            *, t_start: float) -> VoiceTurnResponseV2:
-    """Original single-hop conversational path (agents without a catalog): unchanged except the output guard."""
-    messages = await ctx.build_messages(ctx_key, agent.system_prompt + PHONE_CALL_DIRECTIVE)
+    """Single-hop conversational path (with unified Hybrid RAG for policy/FAQ chunks)."""
+    rag = await knowledge_rag.retrieve_relevant_knowledge(
+        agent.id, payload.user_message, snapshot=snapshot, top_items=6, top_policies=4
+    )
+    sys_prompt = agent.system_prompt + PHONE_CALL_DIRECTIVE
+    if rag.policies:
+        pol_lines = "\n".join(f"- {c.content}" for c in rag.policies)
+        sys_prompt += f"\n\n[RELEVANT POLICIES & FAQ]\n{pol_lines}"
+    messages = await ctx.build_messages(ctx_key, sys_prompt)
     messages.append({"role": "user", "content": payload.user_message})
     pre_ms = int((time.perf_counter() - t_start) * 1000)
 
@@ -948,20 +1058,33 @@ async def _voice_turn_fsm(payload: VoiceTurnRequest, background_tasks: Backgroun
     async def commit_fn(d: SessionDraft) -> CommitResult:
         return await _commit_with_session(agent, payload.session_id, d)
 
+    async def status_fn(order_code: Optional[str], phone: Optional[str], name: Optional[str]) -> Dict[str, Any]:
+        return await _lookup_order_status(agent.id, order_code, phone, name)
+
+    rag_context = await knowledge_rag.retrieve_relevant_knowledge(
+        agent.id, payload.user_message, snapshot=snapshot, top_items=12, top_policies=4
+    )
+
     async with _session_lock(ctx_key):  # serialises overlapping turns of ONE call so drafts never interleave
         draft = await store.load(agent.id, payload.session_id) or SessionDraft(
             agent_id=agent.id, session_id=payload.session_id)
         draft.turn_count += 1
 
-        system_prompt = build_fsm_system_prompt(agent.system_prompt + PHONE_CALL_DIRECTIVE, snapshot, draft,
-                                                business_type)
+        system_prompt = build_fsm_system_prompt(
+            agent.system_prompt + PHONE_CALL_DIRECTIVE,
+            snapshot,
+            draft,
+            business_type,
+            user_message=payload.user_message,
+            rag_context=rag_context,
+        )
         messages = await ctx.build_messages(ctx_key, system_prompt)
         messages.append({"role": "user", "content": payload.user_message})
         pre_ms = int((time.perf_counter() - t_start) * 1000)
 
         try:
             turn = await run_fsm_turn(messages=messages, draft=draft, snapshot=snapshot,
-                                      business_type=business_type, commit_fn=commit_fn)
+                                      business_type=business_type, commit_fn=commit_fn, status_fn=status_fn)
         except llm_router.LLMRouterError as exc:
             logger.warning("voice turn (fsm) failed: %s", exc)
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1057,7 +1180,7 @@ async def voice_stt_ws(ws: WebSocket) -> None:
 
 
 @app.post("/api/voice/stt", response_model=STTResponse)
-async def voice_stt(file: UploadFile = File(...)) -> STTResponse:
+async def voice_stt(file: UploadFile = File(...), budget: bool = False) -> STTResponse:
     """Accepts uploaded audio bytes, transcribes via Groq Whisper large-v3-turbo / Deepgram."""
     content = await file.read()
     if not content or len(content) < 800:
@@ -1065,7 +1188,7 @@ async def voice_stt(file: UploadFile = File(...)) -> STTResponse:
     t_req = time.monotonic()
     try:
         transcript, confidence, latency_ms = await transcribe_audio(
-            content, file.content_type or "audio/webm"
+            content, file.content_type or "audio/webm", budget_mode=budget if budget else None
         )
         logger.info(
             "STT: %d bytes %s -> %r conf=%.2f groq/dg=%dms total=%dms",
@@ -1098,13 +1221,26 @@ async def voice_stt(file: UploadFile = File(...)) -> STTResponse:
 
 
 @app.post("/api/voice/tts")
-async def voice_tts(req: TTSRequest):
+async def voice_tts(req: TTSRequest, user_id: Optional[str] = Depends(get_optional_user_id)):
     """Synthesizes text to MP3 audio stream via Edge-TTS (Indian Neerja / Prabhat) / ElevenLabs / Deepgram."""
     clean_text = req.text.strip()
     if not clean_text:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="text cannot be blank")
+    voice_id = req.voice_id
+    rate = req.rate
+    if req.agent_id and (not voice_id or not rate):
+        try:
+            agent_snap = await _get_cached_agent(None, req.agent_id, user_id)
+            pcfg = agent_snap.persona_config or {}
+            if str(pcfg.get("mode") or "default").lower() == "custom":
+                if not voice_id and pcfg.get("voice_id"):
+                    voice_id = str(pcfg["voice_id"])
+                if not rate and pcfg.get("speaking_rate"):
+                    rate = str(pcfg["speaking_rate"])
+        except HTTPException:
+            pass
     try:
-        audio_bytes, latency_ms, provider = await synthesize_speech(clean_text, req.voice_id, req.rate)
+        audio_bytes, latency_ms, provider = await synthesize_speech(clean_text, voice_id, rate)
         return Response(
             content=audio_bytes,
             media_type="audio/mpeg",

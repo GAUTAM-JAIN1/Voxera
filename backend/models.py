@@ -82,6 +82,7 @@ class Agent(Base):
     webhook_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     webhook_secret: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     business_type: Mapped[str] = mapped_column(String(32), default="general", nullable=False)
+    persona_config: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType, nullable=True, default=dict)
 
     owner: Mapped[Optional[User]] = relationship(back_populates="agents")
     combat_runs: Mapped[List["CombatRun"]] = relationship(
@@ -270,4 +271,25 @@ class CallTrace(Base):
     fsm_state: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     tools_called_json: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSONType, nullable=True, default=list)
     guard_triggered: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class KnowledgeChunk(Base):
+    """Unified Hybrid RAG knowledge chunk for catalog items, policies, FAQs, and uploaded docs."""
+
+    __tablename__ = "knowledge_chunks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    agent_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    owner_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    source_type: Mapped[str] = mapped_column(String(24), default="document", nullable=False, index=True)
+    source_id: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType, nullable=True, default=dict)
+    embedding: Mapped[Optional[List[float]]] = mapped_column(JSONType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

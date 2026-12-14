@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
 from rapidfuzz import fuzz
 
 from backend.config import settings
-from backend.services import llm_router
+from backend.services import knowledge_rag, llm_router
 from backend.services.catalog_cache import AgentCatalogSnapshot, CatalogItemSnapshot
 from backend.services.entity_resolver import (
     ResolutionStatus,
@@ -301,6 +301,15 @@ _COMMIT_TOOL = _tool(
     "Place the order. Call ONLY after you read the total back and the caller clearly said yes.",
     {"user_explicitly_confirmed": {"type": "boolean"}}, ["user_explicitly_confirmed"],
 )
+_CHECK_ORDER_STATUS_TOOL = _tool(
+    "check_order_status",
+    "Look up an existing order or appointment status from orders_bookings by order code (e.g. VX-4092) or customer phone/name.",
+    {
+        "order_code": {"type": "string", "description": "public order code like VX-4092"},
+        "customer_phone": {"type": "string", "description": "10-digit customer phone number"},
+        "customer_name": {"type": "string", "description": "customer name if code/phone not given"},
+    },
+)
 
 
 def tools_for_state(state: str, business_type: str = "order") -> List[Dict[str, Any]]:
@@ -315,6 +324,7 @@ def tools_for_state(state: str, business_type: str = "order") -> List[Dict[str, 
         tools = [_UPDATE_DRAFT_TOOL]
         if appointment:
             tools.append(_CHECK_SLOT_TOOL)
+    tools.append(_CHECK_ORDER_STATUS_TOOL)
     return tools
 
 
@@ -724,6 +734,7 @@ def finalize_turn(draft: SessionDraft, reply: str) -> str:
 # ----------------------------------------------------------------------------
 
 CommitFn = Callable[[SessionDraft], Awaitable[Any]]  # returns order_commit.CommitResult
+StatusFn = Callable[[Optional[str], Optional[str], Optional[str]], Awaitable[Dict[str, Any]]]
 
 
 @dataclass
@@ -1319,6 +1330,48 @@ async def _tool_commit(args: Dict[str, Any], draft: SessionDraft, snapshot: Agen
     return ToolExecution(apply_commit_result(draft, result, snapshot), commit_result=result)
 
 
+async def _tool_check_order_status(
+    args: Dict[str, Any],
+    draft: SessionDraft,
+    status_fn: Optional[StatusFn],
+) -> ToolExecution:
+    if status_fn is None:
+        return ToolExecution({
+            "ok": False, "tool": "check_order_status", "error": "status_lookup_unavailable",
+            "state": draft.state,
+            "suggested_reply": "Maaf kijiye, abhi order status check karne ki suvidha uplabdh nahi hai.",
+        })
+    order_code = (args.get("order_code") or "").strip().upper() or None
+    phone_raw = (args.get("customer_phone") or draft.customer_phone or "").strip() or None
+    phone = normalize_phone_digits(phone_raw) if phone_raw else None
+    name = (args.get("customer_name") or draft.customer_name or "").strip() or None
+    try:
+        res = await status_fn(order_code, phone, name)
+    except Exception:  # noqa: BLE001
+        logger.exception("status_fn raised")
+        return ToolExecution({
+            "ok": False, "tool": "check_order_status", "error": "status_lookup_failed",
+            "state": draft.state,
+            "suggested_reply": "Maaf kijiye, order status abhi check nahi ho paya. Thodi der baad try karein.",
+        })
+    orders = res.get("orders") or []
+    if not orders:
+        return ToolExecution({
+            "ok": True, "tool": "check_order_status", "found": False, "orders": [],
+            "state": draft.state,
+            "suggested_reply": "Is code ya number se koi order nahi mila. Kya aap apna order code ya phone number confirm kar sakte hain?",
+        })
+    top = orders[0]
+    code = top.get("public_code", "")
+    st = top.get("status", "")
+    tot = top.get("verified_total", "0")
+    return ToolExecution({
+        "ok": True, "tool": "check_order_status", "found": True, "orders": orders,
+        "state": draft.state,
+        "suggested_reply": f"Aapka order {code} abhi '{st}' status par hai, total ₹{tot} hai.",
+    })
+
+
 async def execute_tool(
     name: str,
     arguments: Dict[str, Any],
@@ -1327,6 +1380,7 @@ async def execute_tool(
     business_type: str = "order",
     commit_fn: Optional[CommitFn] = None,
     *,
+    status_fn: Optional[StatusFn] = None,
     parse_error: bool = False,
     user_message: Optional[str] = None,
 ) -> ToolExecution:
@@ -1354,6 +1408,8 @@ async def execute_tool(
         return ToolExecution(_tool_set_details(args, draft, snapshot, business_type))
     if name == "check_slot":
         return ToolExecution(_tool_check_slot(args, draft, snapshot, business_type))
+    if name == "check_order_status":
+        return await _tool_check_order_status(args, draft, status_fn)
     if name == "commit_order":
         return await _tool_commit(args, draft, snapshot, business_type, commit_fn)
     return ToolExecution({"ok": False, "error": "unknown_tool", "tool": name, "suggested_reply": ""})
@@ -1372,15 +1428,33 @@ _STATE_GUIDE = {
 }
 
 
-def _menu_text(snapshot: AgentCatalogSnapshot, limit: int = 40, max_chars: int = 1600) -> str:
-    lines: List[str] = []
-    for it in sorted(snapshot.items, key=lambda i: (i.category, i.name))[:limit]:
-        v = ""
-        if it.variants:
-            pairs = [str(x.get("label")) + " ₹" + fmt_money(x.get("price", 0)) for x in it.variants]
-            v = " (" + " / ".join(pairs) + ")"
-        lines.append(f"- {it.name} ₹{fmt_money(it.price)}{v}" + ("" if it.in_stock else " [OUT OF STOCK]"))
-    return "\n".join(lines)[:max_chars]
+def _format_rag_menu_and_policies(
+    snapshot: AgentCatalogSnapshot,
+    draft: SessionDraft,
+    user_message: str = "",
+    rag_context: Optional[knowledge_rag.RetrievedKnowledge] = None,
+    max_chars: int = 1800,
+) -> Tuple[str, str]:
+    """
+    ONE unified Hybrid RAG retrieval path for ALL catalog sizes (<40 and >40 items).
+    Never uses a <=40 prompt-only bypass.
+    """
+    cart_names = " ".join(i.name for i in draft.items) if draft.items else ""
+    query = f"{user_message} {cart_names}".strip() or "menu price service policy"
+    if rag_context is None:
+        chunks = knowledge_rag.ensure_snapshot_indexed(snapshot)
+        rag_context = knowledge_rag.retrieve_from_chunks(chunks, query, top_items=12, top_policies=4)
+
+    item_lines: List[str] = []
+    for ch in rag_context.items:
+        item_lines.append(f"- {ch.content}")
+    menu_block = "\n".join(item_lines)[:max_chars]
+
+    pol_lines: List[str] = []
+    for ch in rag_context.policies:
+        pol_lines.append(f"- {ch.content}")
+    pol_block = "\n".join(pol_lines)[:1200]
+    return menu_block, pol_block
 
 
 def _cart_and_customer_blocks(draft: SessionDraft) -> Tuple[str, str]:
@@ -1397,8 +1471,15 @@ def _cart_and_customer_blocks(draft: SessionDraft) -> Tuple[str, str]:
     return cart_block, cust_block
 
 
-def build_fsm_system_prompt(base_prompt: str, snapshot: AgentCatalogSnapshot, draft: SessionDraft,
-                            business_type: str) -> str:
+def build_fsm_system_prompt(
+    base_prompt: str,
+    snapshot: AgentCatalogSnapshot,
+    draft: SessionDraft,
+    business_type: str,
+    *,
+    user_message: str = "",
+    rag_context: Optional[knowledge_rag.RetrievedKnowledge] = None,
+) -> str:
     parts = [
         base_prompt,
         "\n\n[ORDER ENGINE RULES]\n"
@@ -1411,8 +1492,13 @@ def build_fsm_system_prompt(base_prompt: str, snapshot: AgentCatalogSnapshot, dr
         "- COMPOUND TURNS: If the caller combines an order change with a policy/discount question (e.g. 'chaas hatao aur discount de do'), execute the tool AND politely answer the policy question (e.g. fixed prices, no discount) in the same reply.\n"
         "- Keep replies to 1-2 short spoken Hinglish sentences.",
     ]
-    if snapshot.items:
-        parts.append("\n\n[MENU]\n" + _menu_text(snapshot))
+    menu_block, pol_block = _format_rag_menu_and_policies(
+        snapshot, draft, user_message=user_message, rag_context=rag_context
+    )
+    if menu_block:
+        parts.append("\n\n[MENU]\n" + menu_block)
+    if pol_block:
+        parts.append("\n\n[POLICIES & FAQ]\n" + pol_block)
     if business_type == "appointment" and snapshot.slots:
         free = [s.slot_label for s in snapshot.slots if s.available][:8]
         parts.append("\n\n[SLOTS AVAILABLE]\n" + (", ".join(free) or "none"))
@@ -1458,6 +1544,7 @@ async def run_fsm_turn(
     snapshot: AgentCatalogSnapshot,
     business_type: str,
     commit_fn: Optional[CommitFn] = None,
+    status_fn: Optional[StatusFn] = None,
     max_tool_hops: int = MAX_TOOL_HOPS,
 ) -> FSMTurnResult:
     """LLM <-> tool loop, at most `max_tool_hops` LLM calls. If a later hop fails (after tools already ran,
@@ -1540,7 +1627,7 @@ async def run_fsm_turn(
         for call in res.tool_calls:
             t0 = time.perf_counter()
             ex = await execute_tool(call.name, call.arguments, draft, snapshot, business_type, commit_fn,
-                                    parse_error=call.parse_error, user_message=latest_user_msg)
+                                    status_fn=status_fn, parse_error=call.parse_error, user_message=latest_user_msg)
             out.tool_ms += int((time.perf_counter() - t0) * 1000)
             if ex.commit_result is not None:
                 out.committed = ex.commit_result

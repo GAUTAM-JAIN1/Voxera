@@ -146,6 +146,21 @@ export interface CatalogParseResponse {
   preview: string;
   char_count: number;
   truncated: boolean;
+  vision_fallback?: boolean;
+}
+
+export interface KnowledgeDocIn {
+  filename: string;
+  doc_type: "catalog" | "policy" | "faq" | "general";
+  content: string;
+}
+
+export interface PersonaConfig {
+  mode: "default" | "custom";
+  calmness: number;
+  confidence: number;
+  voice_id: string;
+  speaking_rate: string;
 }
 
 export interface TranscriptTurn {
@@ -207,6 +222,7 @@ export interface AgentOut {
   auto_patched_count: number;
   verified_score: string;
   catalog_filename?: string | null;
+  persona_config?: PersonaConfig | null;
   created_at: string;
 }
 
@@ -249,6 +265,8 @@ export interface BuildStreamPayload {
   raw_requirements: string;
   catalog_text?: string;
   catalog_filename?: string | null;
+  knowledge_docs?: KnowledgeDocIn[];
+  persona_config?: PersonaConfig;
   tone?: "professional" | "friendly" | "concise";
   language?: "hinglish" | "english" | "hindi";
 }
@@ -408,6 +426,41 @@ export async function parseCatalogFile(file: File): Promise<CatalogParseResponse
     throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
   return data;
+}
+
+export async function parseMultipleCatalogFiles(files: File[]): Promise<CatalogParseResponse[]> {
+  const formData = new FormData();
+  for (const file of files) {
+    formData.append("files", file);
+  }
+  const token = getAuthToken();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  const res = await fetch(`${API_BASE}/api/catalog/parse-multi`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    const detail = data?.detail || "Failed to parse uploaded files";
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+export async function updateAgentPersona(
+  agentId: string,
+  personaConfig: PersonaConfig
+): Promise<AgentOut> {
+  const res = await fetch(`${API_BASE}/api/agents/${encodeURIComponent(agentId)}/persona`, {
+    method: "PATCH",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ persona_config: personaConfig }),
+  });
+  if (!res.ok) throw new Error(await readError(res, "Failed to update persona"));
+  return res.json();
 }
 
 export async function fetchDemoAgent(): Promise<AgentDetailOut> {
@@ -592,7 +645,8 @@ export async function synthesizeSpeech(
   voiceId?: string,
   rate?: string,
   timeoutMsOrSignal: number | AbortSignal = 15000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  agentId?: string
 ): Promise<{ audioBlob: Blob; latencyMs: number; provider: string }> {
   let timeoutMs = 15000;
   let abortSignal = signal;
@@ -603,7 +657,11 @@ export async function synthesizeSpeech(
   }
   const res = await fetchWithTimeout(
     `${API_BASE}/api/voice/tts`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, voice_id: voiceId, rate }) },
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice_id: voiceId, rate, agent_id: agentId }),
+    },
     timeoutMs,
     abortSignal
   );

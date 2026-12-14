@@ -71,6 +71,9 @@ GROQ_70B = Target("groq", "llama-3.3-70b-versatile")
 GROQ_8B = Target("groq", "llama-3.1-8b-instant")
 GROQ_SCOUT = Target("groq", "meta-llama/llama-4-scout-17b-16e-instruct")
 GEMINI_FLASH = Target("gemini", "gemini-2.5-flash")
+GEMINI_FLASH_LITE = Target("gemini", "gemini-2.5-flash-lite")
+GEMMA4_31B = Target("gemini", "gemma-4-31b-it")
+GEMMA4_26B = Target("gemini", "gemma-4-26b-a4b-it")
 
 VOICE_REALTIME = "voice_realtime"
 BUILDER_AND_JUDGE = "builder_and_judge"
@@ -78,17 +81,17 @@ COMBAT_WORKER = "combat_worker"
 SUMMARIZER = "summarizer"
 
 PROFILE_CHAINS: Dict[str, Sequence[Target]] = {
-    # Voice: verified active Groq models first (with reasoning_effort="low" for sub-second speed, zero 404 delay)
-    VOICE_REALTIME: (GROQ_20B, GROQ_QWEN, GROQ_120B, GEMINI_FLASH),
-    BUILDER_AND_JUDGE: (GROQ_120B, GROQ_20B, GROQ_QWEN, GROQ_70B, GEMINI_FLASH, CEREBRAS_70B),
-    COMBAT_WORKER: (GROQ_20B, GROQ_QWEN, GROQ_120B, GROQ_70B, CEREBRAS_70B, GEMINI_FLASH),
-    SUMMARIZER: (GROQ_QWEN, GROQ_20B, GROQ_120B, GROQ_8B, CEREBRAS_70B, GEMINI_FLASH),
+    # Voice: fast non-reasoning Groq primary, Gemma 4 26B-A4B MoE / Gemini 2.5 Flash-Lite fallback
+    VOICE_REALTIME: (GROQ_20B, GEMMA4_26B, GEMINI_FLASH_LITE, GROQ_120B, GEMINI_FLASH),
+    BUILDER_AND_JUDGE: (GEMMA4_31B, GROQ_120B, GROQ_20B, GROQ_QWEN, GROQ_70B, GEMINI_FLASH_LITE, GEMINI_FLASH, CEREBRAS_70B),
+    COMBAT_WORKER: (GROQ_20B, GEMMA4_26B, GROQ_QWEN, GROQ_120B, GROQ_70B, CEREBRAS_70B, GEMINI_FLASH_LITE, GEMINI_FLASH),
+    SUMMARIZER: (GROQ_8B, GEMINI_FLASH_LITE, GROQ_20B, CEREBRAS_70B, GEMINI_FLASH),
 }
 
-# Tool-calling chains: verified active models on this Groq tier (probed with probe_groq_tools.py).
-# reasoning_effort="low" keeps gpt-oss-20b/120b at ~500-750ms without 4s reasoning stalls or 404 failovers.
-VOICE_TOOL_CHAIN: Sequence[Target] = (GROQ_20B, GROQ_120B, GEMINI_FLASH)
-VOICE_FAST_TEXT_CHAIN: Sequence[Target] = (GROQ_20B, GROQ_120B, GEMINI_FLASH)
+# Tool-calling chains: verified active models on Groq + Gemini Flash-Lite / Gemma 4 26B-A4B fallbacks.
+# reasoning_effort="low" keeps gpt-oss-20b/120b fast; reasoning_effort="none" disables thinking on Gemini voice calls.
+VOICE_TOOL_CHAIN: Sequence[Target] = (GROQ_20B, GEMINI_FLASH_LITE, GEMMA4_26B, GROQ_120B, GEMINI_FLASH)
+VOICE_FAST_TEXT_CHAIN: Sequence[Target] = (GROQ_20B, GEMMA4_26B, GEMINI_FLASH_LITE, GROQ_120B, GEMINI_FLASH)
 TOOL_CHAINS: Dict[str, Sequence[Target]] = {VOICE_REALTIME: VOICE_TOOL_CHAIN}
 
 DEFAULT_TIMEOUTS: Dict[str, float] = {
@@ -256,6 +259,7 @@ async def _call_once(
     max_tokens: int,
     json_mode: bool,
     timeout: float,
+    disable_thinking: bool = False,
 ) -> str:
     client = _get_client(target.provider)
     kwargs: Dict[str, Any] = dict(
@@ -267,10 +271,16 @@ async def _call_once(
     )
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
+        if target.provider == "gemini" and "gemma-4-31b" in target.model:
+            kwargs["reasoning_effort"] = "low"
     elif target.provider == "groq" and "gpt-oss" in target.model:
         kwargs["extra_body"] = {"reasoning_effort": "low"}
     elif target.provider == "groq" and "qwen" in target.model:
         kwargs["extra_body"] = {"reasoning_effort": "none"}  # qwen3 accepts none/default, not low
+    elif disable_thinking and target.provider == "gemini":
+        kwargs["reasoning_effort"] = "none"
+    elif target.provider == "gemini" and "gemma-4-31b" in target.model:
+        kwargs["reasoning_effort"] = "low"
 
     async def _create() -> Any:
         return await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
@@ -278,11 +288,12 @@ async def _call_once(
     try:
         resp = await _create()
     except openai.BadRequestError:
-        if not json_mode and "extra_body" not in kwargs:
+        if not json_mode and "extra_body" not in kwargs and "reasoning_effort" not in kwargs:
             raise
         # Some models reject response_format / reasoning_effort; retry once without them.
         kwargs.pop("response_format", None)
         kwargs.pop("extra_body", None)
+        kwargs.pop("reasoning_effort", None)
         resp = await _create()
 
     msg = resp.choices[0].message if resp.choices else None
@@ -302,6 +313,7 @@ async def _run_chain(
     max_tokens: int,
     json_mode: bool,
     timeout: float,
+    disable_thinking: bool = False,
 ) -> LLMResult:
     errors: List[str] = []
     for attempt, target in enumerate(chain, start=1):
@@ -309,7 +321,7 @@ async def _run_chain(
         try:
             text = await _call_once(
                 target, messages, temperature=temperature, max_tokens=max_tokens,
-                json_mode=json_mode, timeout=timeout,
+                json_mode=json_mode, timeout=timeout, disable_thinking=disable_thinking,
             )
             if not text:
                 raise openai.APIConnectionError(request=httpx.Request("POST", PROVIDERS[target.provider].base_url))
@@ -341,7 +353,13 @@ async def chat_completion(
     if not chain:
         raise LLMRouterError("No LLM provider configured (set GROQ_API_KEY, CEREBRAS_API_KEY or GEMINI_API_KEY).")
     eff_timeout = timeout if timeout is not None else DEFAULT_TIMEOUTS[profile]
-    kwargs = dict(temperature=temperature, max_tokens=max_tokens, json_mode=json_mode, timeout=eff_timeout)
+    kwargs = dict(
+        temperature=temperature,
+        max_tokens=max_tokens,
+        json_mode=json_mode,
+        timeout=eff_timeout,
+        disable_thinking=(profile == VOICE_REALTIME),
+    )
 
     if profile in GUARDED_PROFILES:
         async with _get_semaphore():
@@ -499,12 +517,15 @@ async def _tool_call_once(
         kwargs["tool_choice"] = tool_choice
     if target.provider == "groq" and "gpt-oss" in target.model:
         kwargs["extra_body"] = {"reasoning_effort": "low"}
+    elif target.provider == "gemini":
+        kwargs["reasoning_effort"] = "none"
     try:
         resp = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
     except openai.BadRequestError:
-        if "extra_body" not in kwargs:
+        if "extra_body" not in kwargs and "reasoning_effort" not in kwargs:
             raise
         kwargs.pop("extra_body", None)
+        kwargs.pop("reasoning_effort", None)
         resp = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=timeout + 1.0)
 
     msg = resp.choices[0].message if resp.choices else None

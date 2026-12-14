@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models import Agent, AgentPolicy, CatalogItem, ServiceSlot
+from backend.services import knowledge_rag
 from backend.services.llm_router import BUILDER_AND_JUDGE, LLMRouterError, chat_json
 
 logger = logging.getLogger("voxera.catalog_extractor")
@@ -138,8 +139,8 @@ async def extract_catalog_spec(
     something that doesn't validate."""
     user_prompt = (
         f"Business type hint (may be wrong, verify against the text): {business_type_hint or '(none)'}\n\n"
-        f"OWNER DESCRIPTION:\n{(raw_requirements or '')[:3000]}\n\n"
-        f"CATALOG / PRICE LIST:\n{(catalog_text or '')[:6000] or '(none uploaded)'}"
+        f"OWNER DESCRIPTION:\n{(raw_requirements or '')[:6000]}\n\n"
+        f"CATALOG / PRICE LIST:\n{(catalog_text or '')[:50000] or '(none uploaded)'}"
     )
     try:
         raw = await chat_json(
@@ -228,6 +229,7 @@ async def persist_extracted_catalog(
     agent_id: str,
     owner_id: str,
     spec: ExtractedCatalogSpec,
+    knowledge_docs: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, int]:
     """Upserts catalog_items / service_slots / agent_policies for one agent. Idempotent:
     a re-run (e.g. agent rebuild) updates existing rows by (agent_id, name) / version
@@ -277,5 +279,26 @@ async def persist_extracted_catalog(
     if agent is not None:
         agent.business_type = spec.business_type
 
-    await db.commit()
-    return {"catalog_items": item_count, "service_slots": slot_count, "agent_policies": policy_count}
+    await db.flush()
+
+    all_items = (await db.execute(select(CatalogItem).where(CatalogItem.agent_id == agent_id))).scalars().all()
+    all_policies = (await db.execute(
+        select(AgentPolicy).where(AgentPolicy.agent_id == agent_id, AgentPolicy.is_active.is_(True))
+    )).scalars().all()
+    docs_to_index: List[Dict[str, str]] = list(knowledge_docs or [])
+    if not docs_to_index and agent is not None:
+        spec_docs = (agent.compiled_spec or {}).get("knowledge_docs") if isinstance(agent.compiled_spec, dict) else None
+        if isinstance(spec_docs, list):
+            docs_to_index = [d for d in spec_docs if isinstance(d, dict)]
+        elif (agent.catalog_text or "").strip():
+            docs_to_index = [{"filename": agent.catalog_filename or "uploaded_knowledge", "doc_type": "document", "content": agent.catalog_text}]
+
+    chunk_count = await knowledge_rag.index_agent_knowledge(
+        db, agent_id, owner_id, all_items, all_policies, docs_to_index
+    )
+    return {
+        "catalog_items": item_count,
+        "service_slots": slot_count,
+        "agent_policies": policy_count,
+        "knowledge_chunks": chunk_count,
+    }

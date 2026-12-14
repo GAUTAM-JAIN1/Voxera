@@ -202,10 +202,10 @@ def test_duplicate_adds_merge_quantity():
 
 def test_state_scoped_tool_schemas():
     names = lambda s, bt="order": {t["function"]["name"] for t in tools_for_state(s, bt)}
-    assert names(FSMState.BROWSING) == {"update_draft"}
-    assert names(FSMState.COLLECTING_ITEMS, "appointment") == {"update_draft", "check_slot"}
-    assert names(FSMState.COLLECTING_DETAILS) == {"set_customer_details", "update_draft"}
-    assert names(FSMState.AWAITING_CONFIRM) == {"commit_order", "update_draft"}
+    assert names(FSMState.BROWSING) == {"update_draft", "check_order_status"}
+    assert names(FSMState.COLLECTING_ITEMS, "appointment") == {"update_draft", "check_slot", "check_order_status"}
+    assert names(FSMState.COLLECTING_DETAILS) == {"set_customer_details", "update_draft", "check_order_status"}
+    assert names(FSMState.AWAITING_CONFIRM) == {"commit_order", "update_draft", "check_order_status"}
 
 
 def test_tool_not_available_in_state():

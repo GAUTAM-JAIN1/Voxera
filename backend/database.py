@@ -100,6 +100,7 @@ _AGENTS_NEW_COLUMNS: list[tuple[str, str, str]] = [
     ("webhook_url", "VARCHAR(512)", "VARCHAR(512)"),
     ("webhook_secret", "VARCHAR(128)", "VARCHAR(128)"),
     ("business_type", "VARCHAR(32) NOT NULL DEFAULT 'general'", "VARCHAR(32) NOT NULL DEFAULT 'general'"),
+    ("persona_config", "JSONB DEFAULT '{}'::jsonb", "TEXT DEFAULT '{}'"),
 ]
 
 

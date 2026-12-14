@@ -29,6 +29,8 @@ DEFAULT_ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"      # Multilingual v2.5
 DEFAULT_DEEPGRAM_TTS_MODEL = "aura-asteria-en"         # Conversational female
 
 STRICT_INDIAN_VOICE = os.getenv("VOXERA_TTS_STRICT_INDIAN", "1").strip().lower() not in ("0", "false", "no", "off")
+STT_BUDGET_MODE = os.getenv("VOXERA_STT_BUDGET_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+STT_BUDGET_MAX_BYTES = int(os.getenv("VOXERA_STT_BUDGET_MAX_BYTES", str(512 * 1024)))
 _INDIAN_VOICE_RE = re.compile(r"^(hi|en)-IN-\w+Neural$")
 EDGE_ATTEMPT_TIMEOUT_S = 6.0  # per attempt; 2 attempts max
 
@@ -133,10 +135,14 @@ def sanitize_for_tts(text: str) -> str:
 async def transcribe_audio_groq_whisper(
     file_bytes: bytes,
     content_type: str = "audio/webm",
+    budget_mode: bool = False,
 ) -> Tuple[str, float, int]:
     """Transcribes audio using Groq Whisper large-v3-turbo with Hinglish priming."""
     if not settings.GROQ_API_KEY:
         raise VoiceServiceError("GROQ_API_KEY is not configured")
+
+    if budget_mode and len(file_bytes) > STT_BUDGET_MAX_BYTES:
+        file_bytes = file_bytes[:STT_BUDGET_MAX_BYTES]
 
     url = "https://api.groq.com/openai/v1/audio/transcriptions"
     headers = {"Authorization": f"Bearer {settings.GROQ_API_KEY}"}
@@ -148,7 +154,7 @@ async def transcribe_audio_groq_whisper(
     data = {
         "model": "whisper-large-v3-turbo",
         "temperature": "0",
-        "response_format": "verbose_json",
+        "response_format": "json" if budget_mode else "verbose_json",
         "prompt": _WHISPER_PROMPT,
     }
 
@@ -189,13 +195,21 @@ async def transcribe_audio_groq_whisper(
 async def transcribe_audio_deepgram(
     file_bytes: bytes,
     content_type: str = "audio/webm",
+    budget_mode: bool = False,
 ) -> Tuple[str, float, int]:
-    """Fallback STT using Deepgram nova-3 multilingual or nova-2."""
+    """Fallback STT using Deepgram nova-3 multilingual or nova-2 (budget mode uses nova-2 directly)."""
     if not settings.DEEPGRAM_API_KEY:
         raise VoiceServiceError("DEEPGRAM_API_KEY is not configured")
 
-    # Try nova-3 with multilingual support first
-    url = "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true"
+    if budget_mode and len(file_bytes) > STT_BUDGET_MAX_BYTES:
+        file_bytes = file_bytes[:STT_BUDGET_MAX_BYTES]
+
+    # Budget mode skips nova-3 and uses cheaper nova-2 directly
+    url = (
+        "https://api.deepgram.com/v1/listen?model=nova-2&detect_language=true&smart_format=true"
+        if budget_mode
+        else "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true"
+    )
     headers = {
         "Authorization": f"Token {settings.DEEPGRAM_API_KEY}",
         "Content-Type": content_type or "audio/webm",
@@ -234,6 +248,7 @@ async def transcribe_audio_deepgram(
 async def transcribe_audio(
     file_bytes: bytes,
     content_type: str = "audio/webm",
+    budget_mode: Optional[bool] = None,
 ) -> Tuple[str, float, int]:
     """
     Primary STT router:
@@ -243,17 +258,18 @@ async def transcribe_audio(
     if not file_bytes or len(file_bytes) < 800:
         return "", 0.0, 0
     content_type = (content_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+    use_budget = STT_BUDGET_MODE if budget_mode is None else bool(budget_mode)
 
     # 1. Groq Whisper Large v3 Turbo
     if settings.GROQ_API_KEY:
         try:
-            return await transcribe_audio_groq_whisper(file_bytes, content_type)
+            return await transcribe_audio_groq_whisper(file_bytes, content_type, budget_mode=use_budget)
         except Exception as exc:
             logger.warning("Groq Whisper failed (%s). Failing over to Deepgram...", exc)
 
     # 2. Deepgram Fallback
     if settings.DEEPGRAM_API_KEY:
-        return await transcribe_audio_deepgram(file_bytes, content_type)
+        return await transcribe_audio_deepgram(file_bytes, content_type, budget_mode=use_budget)
 
     raise VoiceServiceError("No STT provider configured (set GROQ_API_KEY or DEEPGRAM_API_KEY).")
 
@@ -411,9 +427,17 @@ async def synthesize_speech_deepgram(
 _edge_cooldown_until: float = 0.0
 EDGE_COOLDOWN_SECONDS: float = 15.0
 
-# In-memory TTS audio cache: bounded LRU (max 64 entries), 0ms response on repeated or pre-fetched lines
+# In-memory TTS audio cache: bounded LRU (max 256 entries, 1h TTL), 0ms response on repeated or pre-fetched lines
 _TTS_CACHE: Dict[str, Tuple[bytes, float]] = {}
-_MAX_TTS_CACHE_ENTRIES = 64
+_MAX_TTS_CACHE_ENTRIES = 256
+_TTS_CACHE_TTL_SECONDS = 3600.0
+
+
+def _cache_tts_put(cache_key: str, audio: bytes, now: float) -> None:
+    if len(_TTS_CACHE) >= _MAX_TTS_CACHE_ENTRIES:
+        oldest_key = min(_TTS_CACHE, key=lambda k: _TTS_CACHE[k][1])
+        _TTS_CACHE.pop(oldest_key, None)
+    _TTS_CACHE[cache_key] = (audio, now)
 
 
 async def synthesize_speech(
@@ -443,7 +467,7 @@ async def synthesize_speech(
 
     # In-memory audio cache check (0ms delivery)
     cached = _TTS_CACHE.get(cache_key)
-    if cached is not None and (now - cached[1]) < 900.0:
+    if cached is not None and (now - cached[1]) < _TTS_CACHE_TTL_SECONDS:
         return cached[0], 5, "edge-tts"
 
     def _eleven_ok() -> bool:
@@ -457,10 +481,7 @@ async def synthesize_speech(
         try:
             audio, lat = await synthesize_speech_edge_tts(clean_text, voice=target_voice, rate=eff_rate)
             _edge_cooldown_until = 0.0
-            if len(_TTS_CACHE) >= _MAX_TTS_CACHE_ENTRIES:
-                oldest_key = min(_TTS_CACHE, key=lambda k: _TTS_CACHE[k][1])
-                _TTS_CACHE.pop(oldest_key, None)
-            _TTS_CACHE[cache_key] = (audio, now)
+            _cache_tts_put(cache_key, audio, now)
             return audio, lat, "edge-tts"
         except Exception as exc:
             if has_fallback:
@@ -470,10 +491,7 @@ async def synthesize_speech(
     if strict:
         try:
             audio, lat = await synthesize_speech_gtts(clean_text)
-            if len(_TTS_CACHE) >= _MAX_TTS_CACHE_ENTRIES:
-                oldest_key = min(_TTS_CACHE, key=lambda k: _TTS_CACHE[k][1])
-                _TTS_CACHE.pop(oldest_key, None)
-            _TTS_CACHE[cache_key] = (audio, now)
+            _cache_tts_put(cache_key, audio, now)
             return audio, lat, "gtts"
         except Exception as gtts_err:
             logger.warning("gTTS fallback failed (%s). Raising Indian-voice error.", gtts_err)

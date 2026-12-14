@@ -15,9 +15,19 @@ import {
   type AgentDetailOut,
   type AgentOut,
   type CombatCaseOut,
+  type KnowledgeDocIn,
+  type PersonaConfig,
   type SSEEvent,
   type UserOut,
 } from "@/lib/api";
+
+export const DEFAULT_PERSONA_CONFIG: PersonaConfig = {
+  mode: "default",
+  calmness: 0.5,
+  confidence: 0.7,
+  voice_id: "",
+  speaking_rate: "",
+};
 
 export type Mode = "user" | "developer";
 export type Theme = "dark" | "light";
@@ -33,6 +43,8 @@ export interface UploadedFile {
   contentPreview: string;
   extractedText?: string;
   charCount?: number;
+  docType?: "catalog" | "policy" | "faq" | "general";
+  visionFallback?: boolean;
 }
 
 export interface User {
@@ -78,6 +90,7 @@ export interface WorkspaceAgent {
   userId?: string | null;
   owner_id?: string | null;
   claimed?: boolean;
+  personaConfig?: PersonaConfig;
 }
 
 export interface AutoPatchEvent {
@@ -146,6 +159,14 @@ export interface VoxeraStoreState {
   setPromptText: (text: string) => void;
   uploadedFile: UploadedFile | null;
   setUploadedFile: (file: UploadedFile | null) => void;
+  uploadedFiles: UploadedFile[];
+  setUploadedFiles: (files: UploadedFile[]) => void;
+  addUploadedFiles: (files: UploadedFile[]) => void;
+  removeUploadedFile: (name: string) => void;
+  updateUploadedFileDocType: (name: string, docType: "catalog" | "policy" | "faq" | "general") => void;
+  personaConfig: PersonaConfig;
+  setPersonaConfig: (partial: Partial<PersonaConfig>) => void;
+  resetPersonaConfig: () => void;
   tone: Tone;
   setTone: (tone: Tone) => void;
   language: Language;
@@ -219,6 +240,7 @@ export function mapBackendAgentToWorkspace(
     userId: a.user_id,
     owner_id: a.user_id,
     claimed: a.claimed || !!a.user_id,
+    personaConfig: a.persona_config || undefined,
     testCases:
       "test_cases" in a && a.test_cases
         ? a.test_cases.map(mapBackendCaseToFrontend)
@@ -830,7 +852,35 @@ export const useVoxeraStore = create<VoxeraStoreState>((set, get) => ({
   promptText: "",
   setPromptText: (text) => set({ promptText: text }),
   uploadedFile: null,
-  setUploadedFile: (file) => set({ uploadedFile: file }),
+  setUploadedFile: (file) => set({ uploadedFile: file, uploadedFiles: file ? [file] : [] }),
+  uploadedFiles: [],
+  setUploadedFiles: (files) => set({ uploadedFiles: files, uploadedFile: files[0] ?? null }),
+  addUploadedFiles: (files) =>
+    set((s) => {
+      const merged = [...s.uploadedFiles];
+      for (const f of files) {
+        const idx = merged.findIndex((x) => x.name === f.name);
+        if (idx >= 0) merged[idx] = f;
+        else merged.push(f);
+      }
+      return { uploadedFiles: merged, uploadedFile: merged[0] ?? null };
+    }),
+  removeUploadedFile: (name) =>
+    set((s) => {
+      const next = s.uploadedFiles.filter((f) => f.name !== name);
+      return { uploadedFiles: next, uploadedFile: next[0] ?? null };
+    }),
+  updateUploadedFileDocType: (name, docType) =>
+    set((s) => {
+      const next = s.uploadedFiles.map((f) => (f.name === name ? { ...f, docType } : f));
+      return { uploadedFiles: next, uploadedFile: next[0] ?? null };
+    }),
+  personaConfig: { ...DEFAULT_PERSONA_CONFIG },
+  setPersonaConfig: (partial) =>
+    set((s) => ({
+      personaConfig: { ...s.personaConfig, ...partial },
+    })),
+  resetPersonaConfig: () => set({ personaConfig: { ...DEFAULT_PERSONA_CONFIG } }),
   tone: "professional",
   setTone: (tone) => set({ tone }),
   language: "hinglish",
@@ -874,13 +924,28 @@ export const useVoxeraStore = create<VoxeraStoreState>((set, get) => ({
     });
 
     const buildStartTime = Date.now();
+    const docsList: KnowledgeDocIn[] = state.uploadedFiles.map((f) => ({
+      filename: f.name,
+      doc_type: f.docType || "general",
+      content: f.extractedText || f.contentPreview || "",
+    }));
+    const combinedCatalogText =
+      docsList.length > 0
+        ? docsList.map((d) => `=== ${d.filename} (${d.doc_type}) ===\n${d.content}`).join("\n\n")
+        : state.uploadedFile?.extractedText || state.uploadedFile?.contentPreview || "";
+    const combinedFilenames =
+      state.uploadedFiles.length > 0
+        ? state.uploadedFiles.map((f) => f.name).join(", ")
+        : state.uploadedFile?.name || null;
 
     try {
       await streamAgentBuild(
         {
           raw_requirements: state.promptText.trim(),
-          catalog_text: state.uploadedFile?.extractedText || state.uploadedFile?.contentPreview || "",
-          catalog_filename: state.uploadedFile?.name || null,
+          catalog_text: combinedCatalogText,
+          catalog_filename: combinedFilenames,
+          knowledge_docs: docsList,
+          persona_config: state.personaConfig,
           tone: state.tone,
           language: state.language,
         },

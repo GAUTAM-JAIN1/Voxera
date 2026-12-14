@@ -7,19 +7,23 @@ characters / broken whitespace and hard-capped at MAX_CHARS characters.
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import csv
 import io
 import logging
 import os
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
+import httpx
 from pypdf import PdfReader
+
+from backend.config import settings
 
 logger = logging.getLogger("voxera.catalog_parser")
 
-MAX_CHARS = 12_000
+MAX_CHARS = 500_000  # generous safety ceiling; no 6k/12k truncation for knowledge docs
 PREVIEW_CHARS = 400
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 80
@@ -85,7 +89,7 @@ def _csv_to_text(text: str) -> str:
             line = " | ".join(cells)
             lines.append(line)
             total += len(line) + 1
-            if total > MAX_CHARS * 2 or idx > 5000:
+            if total > MAX_CHARS or idx > 20_000:
                 break
     except csv.Error:
         return text
@@ -111,7 +115,7 @@ def _pdf_to_text(data: bytes) -> str:
                 continue
             parts.append(page_text)
             total += len(page_text)
-            if total >= MAX_CHARS * 2:
+            if total >= MAX_CHARS:
                 break
         return "\n\n".join(parts)
     except CatalogParseError:
@@ -119,6 +123,49 @@ def _pdf_to_text(data: bytes) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning("PDF parse failed: %s", exc)
         raise CatalogParseError("Could not read this PDF file.", 400) from exc
+
+
+async def _vision_fallback_pdf(filename: str, data: bytes) -> str:
+    """Cloud multimodal vision OCR fallback for scanned/image-only PDFs when pypdf yields empty text."""
+    if not settings.has_gemini:
+        return ""
+    b64 = base64.b64encode(data).decode("ascii")
+    payload = {
+        "contents": [{
+            "parts": [
+                {
+                    "text": (
+                        "Extract all readable text, catalog items, prices, variants, service slots, "
+                        "and policy/FAQ rules verbatim from this PDF document. Output ONLY the extracted text."
+                    )
+                },
+                {"inline_data": {"mime_type": "application/pdf", "data": b64}},
+            ]
+        }],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 8192},
+    }
+    models = ("gemini-2.5-flash-lite", "gemini-2.5-flash")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=5.0)) as client:
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={settings.GEMINI_API_KEY}"
+            try:
+                resp = await client.post(url, json=payload)
+                if resp.status_code != 200:
+                    logger.warning("PDF vision fallback (%s) failed with status %s", model, resp.status_code)
+                    continue
+                body = resp.json()
+                candidates = body.get("candidates") or []
+                if not candidates:
+                    continue
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                extracted = "\n".join(str(p.get("text") or "") for p in parts if p.get("text"))
+                cleaned = clean_text(extracted)
+                if cleaned:
+                    logger.info("PDF vision fallback (%s) extracted %d chars from %s", model, len(cleaned), filename)
+                    return cleaned
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("PDF vision fallback (%s) error for %s: %s", model, filename, exc)
+    return ""
 
 
 def _parse_sync(filename: str, data: bytes) -> Dict[str, Any]:
@@ -141,7 +188,7 @@ def _parse_sync(filename: str, data: bytes) -> Dict[str, Any]:
         raw_text = _decode(data)
 
     text = clean_text(raw_text)
-    if not text:
+    if not text and ext != ".pdf":
         raise CatalogParseError("No readable text found (scanned or image-only file?).", 422)
 
     truncated = len(text) > MAX_CHARS
@@ -150,14 +197,35 @@ def _parse_sync(filename: str, data: bytes) -> Dict[str, Any]:
 
     return {
         "filename": safe_name,
+        "ext": ext,
         "size_kb": round(len(data) / 1024, 1),
         "extracted_text": text,
         "preview": text[:PREVIEW_CHARS],
         "char_count": len(text),
         "truncated": truncated,
+        "vision_fallback": False,
     }
 
 
 async def parse_catalog_file(filename: str, data: bytes) -> Dict[str, Any]:
-    """Parse uploaded bytes. Returns {filename, size_kb, extracted_text, preview, char_count, truncated}."""
-    return await asyncio.to_thread(_parse_sync, filename, data)
+    """Parse uploaded bytes. Uses cloud multimodal vision fallback ONLY when pypdf extracts empty text."""
+    result = await asyncio.to_thread(_parse_sync, filename, data)
+    ext = result.pop("ext", "")
+    if not result["extracted_text"] and ext == ".pdf":
+        vision_text = await _vision_fallback_pdf(result["filename"], data)
+        if not vision_text:
+            raise CatalogParseError("No readable text found (scanned or image-only file?).", 422)
+        truncated = len(vision_text) > MAX_CHARS
+        if truncated:
+            vision_text = vision_text[:MAX_CHARS].rstrip()
+        result["extracted_text"] = vision_text
+        result["preview"] = vision_text[:PREVIEW_CHARS]
+        result["char_count"] = len(vision_text)
+        result["truncated"] = truncated
+        result["vision_fallback"] = True
+    return result
+
+
+async def parse_multiple_catalog_files(files: List[Tuple[str, bytes]]) -> List[Dict[str, Any]]:
+    """Parse multiple uploaded files concurrently."""
+    return list(await asyncio.gather(*(parse_catalog_file(name, data) for name, data in files)))

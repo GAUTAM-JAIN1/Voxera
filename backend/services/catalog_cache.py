@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -130,9 +130,22 @@ async def get_agent_snapshot(db: AsyncSession, agent_id: str) -> AgentCatalogSna
     return snapshot
 
 
+_META_INVALIDATORS: List[Callable[[str], None]] = []
+
+
+def register_meta_invalidator(fn: Callable[[str], None]) -> None:
+    if fn not in _META_INVALIDATORS:
+        _META_INVALIDATORS.append(fn)
+
+
 def invalidate_agent(agent_id: str) -> None:
     """Drops the cached snapshot; the next get_agent_snapshot() call reloads from Neon."""
     _CACHE.pop(agent_id, None)
+    for fn in _META_INVALIDATORS:
+        try:
+            fn(agent_id)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def patch_item_stock(agent_id: str, item_id: str, in_stock: bool) -> bool:

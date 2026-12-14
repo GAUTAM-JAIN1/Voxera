@@ -201,7 +201,18 @@ export const AgentLiveSessionModal: React.FC = () => {
         const start = (i: number) => {
           if (i >= chunks.length || bufs[i]) return;
           const p = (async () => {
-            const { audioBlob, latencyMs } = await synthesizeSpeech(chunks[i], voiceId, undefined, 15000, ac.signal);
+            const pcfg = activeLiveAgent?.personaConfig;
+            const isCustom = pcfg?.mode === "custom";
+            const effVoice = (isCustom && pcfg?.voice_id) ? pcfg.voice_id : voiceId;
+            const effRate = (isCustom && pcfg?.speaking_rate) ? pcfg.speaking_rate : undefined;
+            const { audioBlob, latencyMs } = await synthesizeSpeech(
+              chunks[i],
+              effVoice,
+              effRate,
+              15000,
+              ac.signal,
+              activeLiveAgent?.id
+            );
             if (i === 0) setLiveTtsMs(latencyMs || Math.round(performance.now() - t0));
             return ctx.decodeAudioData(await audioBlob.arrayBuffer());
           })();

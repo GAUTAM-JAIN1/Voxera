@@ -38,7 +38,7 @@ _STOPWORDS = {
     "hatana", "hatado", "nikal", "nikalo", "cancel", "remove", "drop",
 }
 
-# Common Whisper STT phonetic misspellings & Devanagari script transliterations
+# Common Whisper STT phonetic misspellings & Devanagari script transliterations (multi-domain)
 _PHONETIC_OR_DEVANAGARI_MAP = {
     # Coke / Cold drink Whisper misspellings & Devanagari
     "कोक": "coke",
@@ -65,6 +65,57 @@ _PHONETIC_OR_DEVANAGARI_MAP = {
     "कबाब": "kebab",
     "हाफ": "half",
     "फुल": "full",
+    # Clinic / Healthcare
+    "डॉक्टर": "doctor",
+    "अपॉइंटमेंट": "appointment",
+    "चेकअप": "checkup",
+    "दवाई": "medicine",
+    "टेस्ट": "test",
+    "ब्लड": "blood",
+    "एक्सरे": "xray",
+    "डेंटल": "dental",
+    "दांत": "tooth",
+    "बुखार": "fever",
+    "कंसल्टेशन": "consultation",
+    "फीस": "fee",
+    # Salon / Grooming
+    "हेयरकट": "haircut",
+    "बाल": "hair",
+    "कटिंग": "cutting",
+    "शेव": "shave",
+    "फेशियल": "facial",
+    "मसाज": "massage",
+    "मेनिक्योर": "manicure",
+    "पेडीक्योर": "pedicure",
+    "बियर्ड": "beard",
+    "स्पा": "spa",
+    "कलर": "color",
+    # Bike / Auto Repair
+    "सर्विस": "service",
+    "बाइक": "bike",
+    "स्कूटर": "scooter",
+    "कार": "car",
+    "ऑयल": "oil",
+    "चेंज": "change",
+    "ब्रेक": "brake",
+    "टायर": "tyre",
+    "पंचर": "puncture",
+    "बैटरी": "battery",
+    "इंजन": "engine",
+    "चेन": "chain",
+    "वॉश": "wash",
+    "रिपेयर": "repair",
+    # General / Retail / Order Status
+    "ऑर्डर": "order",
+    "स्टेटस": "status",
+    "बुकिंग": "booking",
+    "कैंसिल": "cancel",
+    "प्राइस": "price",
+    "रेट": "rate",
+    "बिल": "bill",
+    "डिलीवरी": "delivery",
+    "पाइप": "pipe",
+    "नल": "tap",
 }
 
 

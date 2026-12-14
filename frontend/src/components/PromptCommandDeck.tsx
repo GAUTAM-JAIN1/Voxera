@@ -1,14 +1,14 @@
 "use client";
 
 import React, { memo, useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronDown, FileText, Loader2, Mic, Square, Upload, X } from "lucide-react";
+import { ArrowRight, ChevronDown, FileText, Loader2, Mic, SlidersHorizontal, Square, Upload, X } from "lucide-react";
 import {
   PDF_PREVIEW_PREFIX,
   useVoxeraStore,
   type Language,
   type Tone,
 } from "@/store/useVoxeraStore";
-import { parseCatalogFile, transcribeAudio } from "@/lib/api";
+import { parseCatalogFile, parseMultipleCatalogFiles, transcribeAudio } from "@/lib/api";
 import { useReveal } from "@/components/Reveal";
 
 /* ═════════════════════════════════════════════════════════════
@@ -224,8 +224,13 @@ export const PromptCommandDeck: React.FC = () => {
   const mode = useVoxeraStore((s) => s.mode);
   const promptText = useVoxeraStore((s) => s.promptText);
   const setPromptText = useVoxeraStore((s) => s.setPromptText);
-  const uploadedFile = useVoxeraStore((s) => s.uploadedFile);
-  const setUploadedFile = useVoxeraStore((s) => s.setUploadedFile);
+  const uploadedFiles = useVoxeraStore((s) => s.uploadedFiles);
+  const addUploadedFiles = useVoxeraStore((s) => s.addUploadedFiles);
+  const removeUploadedFile = useVoxeraStore((s) => s.removeUploadedFile);
+  const updateUploadedFileDocType = useVoxeraStore((s) => s.updateUploadedFileDocType);
+  const personaConfig = useVoxeraStore((s) => s.personaConfig);
+  const setPersonaConfig = useVoxeraStore((s) => s.setPersonaConfig);
+  const resetPersonaConfig = useVoxeraStore((s) => s.resetPersonaConfig);
   const tone = useVoxeraStore((s) => s.tone);
   const setTone = useVoxeraStore((s) => s.setTone);
   const language = useVoxeraStore((s) => s.language);
@@ -241,6 +246,7 @@ export const PromptCommandDeck: React.FC = () => {
   const [fileError, setFileError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [isParsingCatalog, setIsParsingCatalog] = useState(false);
+  const [personaOpen, setPersonaOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -394,30 +400,47 @@ export const PromptCommandDeck: React.FC = () => {
     setPromptText(e.target.value);
   };
 
-  /* ── File ingestion ── */
-  const ingestFile = async (file: File) => {
+  /* ── Multi-file ingestion ── */
+  const inferDocType = (filename: string): "catalog" | "policy" | "faq" | "general" => {
+    const low = filename.toLowerCase();
+    if (low.includes("faq")) return "faq";
+    if (low.includes("policy") || low.includes("rule") || low.includes("terms")) return "policy";
+    if (low.includes("menu") || low.includes("catalog") || low.includes("price") || low.endsWith(".csv")) return "catalog";
+    return "general";
+  };
+
+  const ingestFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
     setFileError(null);
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (!["pdf", "txt", "md", "csv"].includes(ext)) {
-      setFileError("UNSUPPORTED FILE · USE PDF / TXT / MD / CSV");
-      return;
-    }
-    if (file.size > MAX_FILE_BYTES) {
-      setFileError("FILE TOO LARGE · MAX 5 MB");
-      return;
+    for (const file of files) {
+      const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+      if (!["pdf", "txt", "md", "csv"].includes(ext)) {
+        setFileError("UNSUPPORTED FILE · USE PDF / TXT / MD / CSV");
+        return;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        setFileError(`FILE TOO LARGE (${file.name}) · MAX 5 MB`);
+        return;
+      }
     }
     setIsParsingCatalog(true);
     try {
-      const parsed = await parseCatalogFile(file);
-      setUploadedFile({
-        name: parsed.filename,
-        sizeKB: parsed.size_kb,
-        contentPreview: parsed.preview,
-        extractedText: parsed.extracted_text,
-        charCount: parsed.char_count,
-      });
+      const parsedList =
+        files.length === 1 ? [await parseCatalogFile(files[0])] : await parseMultipleCatalogFiles(files);
+      addUploadedFiles(
+        parsedList.map((parsed) => ({
+          name: parsed.filename,
+          sizeKB: parsed.size_kb,
+          contentPreview: parsed.preview,
+          extractedText: parsed.extracted_text,
+          charCount: parsed.char_count,
+          docType: inferDocType(parsed.filename),
+          visionFallback: parsed.vision_fallback,
+        }))
+      );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "COULD NOT PARSE CATALOG";
+      const msg = err instanceof Error ? err.message : "COULD NOT PARSE DOCUMENTS";
       setFileError(msg.toUpperCase());
     } finally {
       setIsParsingCatalog(false);
@@ -425,20 +448,20 @@ export const PromptCommandDeck: React.FC = () => {
   };
 
   const onFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = e.target.files;
+    if (files && files.length > 0) void ingestFiles(files);
     e.target.value = "";
-    if (file) void ingestFile(file);
   };
 
   const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) void ingestFile(file);
+    const files = e.dataTransfer.files;
+    if (files && files.length > 0) void ingestFiles(files);
   };
 
   /* ── Build ── */
-  const canBuild = (promptText.trim().length > 0 || uploadedFile !== null) && !isBuilding;
+  const canBuild = (promptText.trim().length > 0 || uploadedFiles.length > 0) && !isBuilding;
 
   const handleBuild = () => {
     if (!canBuild) return;
@@ -533,23 +556,135 @@ export const PromptCommandDeck: React.FC = () => {
               style={{ minHeight: 116, maxHeight: 380 }}
             />
 
-            {/* Attached catalog chip */}
-            {uploadedFile && (
-              <div className="mt-3 flex">
-                <div className="glass-pill flex max-w-full items-center gap-2 py-1.5 pl-3 pr-1.5">
-                  <FileText className="h-3.5 w-3.5 shrink-0 text-[#C8CCD4]" />
-                  <span className="max-w-[220px] truncate text-xs text-zinc-100 sm:max-w-[320px]">{uploadedFile.name}</span>
-                  <span className="shrink-0 text-[10px] tracking-[0.1em] text-zinc-500" style={MONO}>
-                    · {uploadedFile.sizeKB} KB
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setUploadedFile(null)}
-                    aria-label="Remove attached catalog"
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zinc-400 outline-none transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-white/40"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
+            {/* Attached catalog & policy/FAQ document chips */}
+            {uploadedFiles.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {uploadedFiles.map((f) => (
+                  <div key={f.name} className="glass-pill flex max-w-full items-center gap-2 py-1 pl-3 pr-1.5">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-[#C8CCD4]" />
+                    <span className="max-w-[160px] truncate text-xs text-zinc-100 sm:max-w-[240px]">{f.name}</span>
+                    <select
+                      value={f.docType || "general"}
+                      onChange={(e) =>
+                        updateUploadedFileDocType(
+                          f.name,
+                          e.target.value as "catalog" | "policy" | "faq" | "general"
+                        )
+                      }
+                      aria-label={`Document type for ${f.name}`}
+                      className="cursor-pointer rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-zinc-300 outline-none [&>option]:bg-[#141519]"
+                    >
+                      <option value="catalog">Catalog</option>
+                      <option value="policy">Policy</option>
+                      <option value="faq">FAQ</option>
+                      <option value="general">Doc</option>
+                    </select>
+                    <span className="shrink-0 text-[10px] tracking-[0.08em] text-zinc-500" style={MONO}>
+                      {f.sizeKB} KB{f.visionFallback ? " · OCR" : ""}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeUploadedFile(f.name)}
+                      aria-label={`Remove ${f.name}`}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-zinc-400 outline-none transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-white/40"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Collapsible Owner Persona Controls */}
+            {personaOpen && (
+              <div className="mt-3 rounded-xl border border-white/[0.08] bg-white/[0.03] p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                  <span className="telemetry text-[10px] text-zinc-300">OWNER PERSONA CONTROLS</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={resetPersonaConfig}
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] transition-colors ${
+                        personaConfig.mode === "default"
+                          ? "bg-white text-zinc-900 font-semibold"
+                          : "bg-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      Default (Balanced)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPersonaConfig({ mode: "custom" })}
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] transition-colors ${
+                        personaConfig.mode === "custom"
+                          ? "bg-white text-zinc-900 font-semibold"
+                          : "bg-white/[0.06] text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      Custom
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] text-zinc-400">
+                      Calmness ({Math.round(personaConfig.calmness * 100)}%)
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={personaConfig.calmness}
+                      onChange={(e) =>
+                        setPersonaConfig({ mode: "custom", calmness: parseFloat(e.target.value) })
+                      }
+                      className="accent-zinc-200"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] text-zinc-400">
+                      Confidence ({Math.round(personaConfig.confidence * 100)}%)
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={personaConfig.confidence}
+                      onChange={(e) =>
+                        setPersonaConfig({ mode: "custom", confidence: parseFloat(e.target.value) })
+                      }
+                      className="accent-zinc-200"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] text-zinc-400">Voice</span>
+                    <select
+                      value={personaConfig.voice_id}
+                      onChange={(e) => setPersonaConfig({ mode: "custom", voice_id: e.target.value })}
+                      className="rounded-lg border border-white/[0.08] bg-[#141519] px-2 py-1 text-xs text-zinc-200 outline-none"
+                    >
+                      <option value="">Default (Swara Hinglish)</option>
+                      <option value="hi-IN-SwaraNeural">hi-IN-SwaraNeural (Female)</option>
+                      <option value="hi-IN-MadhurNeural">hi-IN-MadhurNeural (Male)</option>
+                      <option value="en-IN-NeerjaNeural">en-IN-NeerjaNeural (Female)</option>
+                      <option value="en-IN-PrabhatNeural">en-IN-PrabhatNeural (Male)</option>
+                    </select>
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] text-zinc-400">Speaking Rate</span>
+                    <select
+                      value={personaConfig.speaking_rate}
+                      onChange={(e) => setPersonaConfig({ mode: "custom", speaking_rate: e.target.value })}
+                      className="rounded-lg border border-white/[0.08] bg-[#141519] px-2 py-1 text-xs text-zinc-200 outline-none"
+                    >
+                      <option value="">Default (+12%)</option>
+                      <option value="-5%">Calm (-5%)</option>
+                      <option value="+0%">Measured (+0%)</option>
+                      <option value="+18%">Brisk (+18%)</option>
+                    </select>
+                  </label>
                 </div>
               </div>
             )}
@@ -599,10 +734,11 @@ export const PromptCommandDeck: React.FC = () => {
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept=".pdf,.txt,.md,.csv"
                 onChange={onFileInput}
                 className="hidden"
-                aria-label="Upload catalog file"
+                aria-label="Upload catalog or policy documents"
               />
               <button
                 type="button"
@@ -615,7 +751,17 @@ export const PromptCommandDeck: React.FC = () => {
                 ) : (
                   <Upload className="h-3.5 w-3.5" />
                 )}
-                <span>{isParsingCatalog ? "Parsing…" : "Upload Catalog"}</span>
+                <span>{isParsingCatalog ? "Parsing…" : uploadedFiles.length > 0 ? `Docs (${uploadedFiles.length})` : "Upload Docs"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPersonaOpen((v) => !v)}
+                aria-expanded={personaOpen}
+                className={`h-9 gap-1.5 px-3 text-xs font-medium ${personaOpen || personaConfig.mode === "custom" ? "btn-white" : "btn-glass"}`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span>{personaConfig.mode === "custom" ? "Persona: Custom" : "Persona"}</span>
               </button>
             </div>
 
@@ -667,7 +813,7 @@ export const PromptCommandDeck: React.FC = () => {
             <span aria-hidden="true" className="text-zinc-600">·</span>
             <span>MEMORY: UPSTASH REDIS</span>
             <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span>CATALOG: {uploadedFile ? `${uploadedFile.charCount || 0} CHARS` : "NONE"}</span>
+            <span>CATALOG: {uploadedFiles.length > 0 ? `${uploadedFiles.reduce((acc, f) => acc + (f.charCount || 0), 0)} CHARS (${uploadedFiles.length} DOCS)` : "NONE"}</span>
           </div>
           <div className="hidden sm:flex items-center gap-2">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
